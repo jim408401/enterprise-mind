@@ -1,0 +1,120 @@
+"""測試設定：不需 Ollama、Qdrant、Docker。
+
+- Qdrant 用記憶體模式
+- Ollama 換成假客戶端（固定向量、固定 OCR 輸出）
+- Huey 立即模式，上傳後同步完成入庫
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import tempfile
+from pathlib import Path
+
+_TMP = Path(tempfile.mkdtemp(prefix="em-test-"))
+os.environ.update(
+    {
+        "EM_DATA_DIR": str(_TMP / "data"),
+        "EM_QDRANT_URL": ":memory:",
+        "EM_HUEY_IMMEDIATE": "true",
+        "EM_EMBED_DIM": "64",
+        "EM_OCR_ENGINE": "vlm",
+    }
+)
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from enterprise_mind.config import get_settings  # noqa: E402
+from enterprise_mind.db import Base, get_engine  # noqa: E402
+from enterprise_mind.services import Services, set_services  # noqa: E402
+from enterprise_mind.vectorstore import VectorStore  # noqa: E402
+
+FAKE_OCR_MARKDOWN = """# 掃描公告
+
+## 一、加班規定
+
+加班需事先經主管核准，每月上限 46 小時。
+
+| 項目 | 費率 |
+| --- | --- |
+| 平日加班 | 1.34 倍 |
+| 假日加班 | 1.67 倍 |
+
+[圖表說明] 長條圖顯示 2025 年各月加班時數，12 月最高。
+"""
+
+
+def fake_vector(text: str, dim: int = 64) -> list[float]:
+    """以字元 bigram 雜湊產生的穩定向量，相近文字會有相近向量。"""
+    v = [0.0] * dim
+    t = text.replace(" ", "")
+    for i in range(len(t) - 1):
+        h = int(hashlib.md5(t[i : i + 2].encode()).hexdigest(), 16)
+        v[h % dim] += 1.0
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+class FakeOllama:
+    def __init__(self, dim: int = 64):
+        self.dim = dim
+        self.embed_calls = 0
+        self.fail_embed = False
+
+    def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
+        from enterprise_mind.ollama import OllamaError
+
+        if self.fail_embed:
+            raise OllamaError("模擬 Ollama 無法連線")
+        self.embed_calls += 1
+        return [fake_vector(t, self.dim) for t in texts]
+
+    def chat_with_image(self, prompt: str, image: Image.Image, model: str | None = None) -> str:
+        return FAKE_OCR_MARKDOWN
+
+    def ping(self) -> list[str]:
+        return ["gemma4:e4b", "bge-m3:latest"]
+
+
+class FakeOcr:
+    def __init__(self):
+        self.ocr_calls = 0
+        self.describe_calls = 0
+
+    def ocr(self, image: Image.Image) -> str:
+        self.ocr_calls += 1
+        return FAKE_OCR_MARKDOWN
+
+    def describe(self, image: Image.Image) -> str:
+        self.describe_calls += 1
+        return "這是一張流程圖：申請 → 主管核准 → 人資備查。"
+
+
+@pytest.fixture
+def settings():
+    return get_settings()
+
+
+@pytest.fixture
+def services(settings):
+    engine = get_engine(settings.db_path)
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    svc = Services(
+        settings=settings, ollama=FakeOllama(), ocr=FakeOcr(), vectors=VectorStore(settings)
+    )
+    set_services(svc)
+    yield svc
+    set_services(None)
+
+
+@pytest.fixture
+def client(services):
+    from enterprise_mind.api.main import app
+
+    with TestClient(app) as c:
+        yield c
