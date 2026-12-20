@@ -20,6 +20,7 @@ pg = st.navigation(
         st.Page(here / "chat.py", title="知識問答", icon=":material/forum:", default=True),
         st.Page(here / "upload.py", title="上傳文件", icon=":material/upload_file:"),
         st.Page(here / "documents.py", title="文件管理", icon=":material/folder_open:"),
+        st.Page(here / "evaluation.py", title="評測", icon=":material/analytics:"),
     ]
 )
 

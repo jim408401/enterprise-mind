@@ -2,7 +2,7 @@
 
 完全離線、跑在 Mac 上的企業內部知識問答平台（Advanced RAG）。使用者自行上傳文件，系統在背景解析、切塊、向量化後存入知識庫。
 
-> 已完成：**里程碑 1** 文件入庫管線、**里程碑 2** 混合檢索＋Rerank＋引用回答、**里程碑 3** Streamlit 前端。下一步：評測集與調參（里程碑 4）。
+> 已完成：**里程碑 1** 文件入庫管線、**里程碑 2** 混合檢索＋Rerank＋引用回答、**里程碑 3** Streamlit 前端、**里程碑 4** 評測（自動出題、檢索／Chunking／RAGAS 評測）。
 
 ## 架構
 
@@ -19,7 +19,8 @@
             │   ├─ 圖片 → VLM OCR
             │   └─ 文件中的圖片／圖表 → VLM 產生描述文字一併入庫
             ├─ OCR 備案：macOS Vision（ocrmac）
-            ├─ 結構化切塊：不跨章節、不跨工作表，保留檔名／頁碼／章節路徑
+            ├─ 切塊（預設依結構：不跨章節、不跨工作表；另有遞迴切分、固定長度可切換）
+            │    └─ 解析結果快取在 data/parsed，換切塊策略或評測時不必重新 OCR
             ├─ embedding（Ollama bge-m3，1024 維）
             ├─ BM25 稀疏向量（jieba 斷詞，繁體先轉簡體再斷詞）
             └─ 寫入 Qdrant（status: ready）
@@ -30,6 +31,12 @@
   ├─ Rerank：bge-reranker-v2-m3（MPS）重新排序，低於門檻的丟掉，取前 6 筆
   │    └─ 全部不相關 → 直接回答「找不到」，不呼叫 LLM
   └─ gemma4:e4b 依參考資料回答，句尾標 [n] 引用；資料不足就說找不到
+
+評測（前端「評測」頁或 enterprise-mind eval）
+  ├─ 自動出題：LLM 讀 chunk 出題，附標準答案與「逐字原文出處」，並驗證出處真的在原文中
+  ├─ 檢索評測：Hit@1/3/5/10、MRR@10，比較 Dense／BM25／混合／混合＋Rerank
+  ├─ Chunking 比較：三種策略各建暫存 collection，用同一份評測集比較
+  └─ 回答評測：作答率、拒答正確率、引用率＋RAGAS（評審同樣用本機 Ollama）
 ```
 
 | 元件 | 選用 |
@@ -39,7 +46,8 @@
 | Reranker | `BAAI/bge-reranker-v2-m3`（sentence-transformers CrossEncoder，Apple Silicon 用 MPS＋fp16） |
 | 向量庫 | Qdrant（Docker），單一 collection、以 `kb_id` 過濾；dense＋sparse 具名向量 |
 | 關鍵字檢索 | BM25：jieba 斷詞＋OpenCC 繁轉簡，存成 Qdrant sparse 向量，IDF 由 Qdrant 計算 |
-| 前端 | Streamlit（知識問答、上傳文件、文件管理） |
+| 前端 | Streamlit（知識問答、上傳文件、文件管理、評測） |
+| 評測 | RAGAS（Faithfulness、Answer Relevancy、Context Precision／Recall），評審模型走 Ollama 的 OpenAI 相容端點 |
 | 文件解析 | Docling、python-docx、openpyxl、pypdfium2；備案 OCR `ocrmac` |
 | 後端 | FastAPI、Huey＋SQLite、SQLAlchemy |
 | 開發 | uv、pytest、ruff |
@@ -202,8 +210,55 @@ Qdrant payload：`text`、`document_id`、`kb_id`、`filename`、`page_start`、
 | `EM_LLM_NUM_CTX` | `8192` | LLM 上下文長度 |
 | `EM_DESCRIBE_PICTURES` | `true` | 文字型文件裡的圖片是否交給 VLM 描述（關掉可大幅加速） |
 | `EM_SCANNED_PAGE_MIN_CHARS` | `20` | PDF 頁面文字少於此字數視為掃描頁 |
+| `EM_CHUNK_STRATEGY` | `structure` | 切塊策略：`structure`（依章節結構）、`recursive`（遞迴切分）、`fixed`（固定長度）；改了之後要重新索引 |
 | `EM_CHUNK_SIZE` / `EM_CHUNK_OVERLAP` | `800` / `120` | 切塊大小（字元） |
+| `EM_EVAL_JUDGE_MODEL` | 同 `EM_LLM_MODEL` | RAGAS 評審模型；有更大的模型可指定，評分會更準 |
+| `EM_EVAL_JUDGE_MODE` | `json_schema` | 評審的結構化輸出方式；評分常失敗時改 `json` 或 `md_json` |
 | `EM_MAX_UPLOAD_MB` | `200` | 單檔上限 |
+
+## 評測
+
+評測用來回答兩個問題：**檢索有沒有找到對的段落**、**回答有沒有忠於資料**。第一次使用：
+
+```bash
+uv sync --extra eval     # 安裝 RAGAS（只有評測需要）
+```
+
+### 在前端操作
+
+「評測」頁分三個分頁：
+
+1. **評測集**：按「自動出題」，選知識庫與題數。LLM 會從文件抽段落出題，每題附標準答案與逐字原文出處；另外產生幾題知識庫裡沒有答案的題目，用來測拒答。題目可以直接在表格裡修改、刪除、新增。「加入有評價的回答」會把聊天中按過讚／倒讚的問題加進來（按讚的回答當標準答案）。
+2. **執行評測**：勾選要跑的項目後開始，在背景執行，可以切到其他頁面。
+3. **報告**：表格與長條圖比較各種設定，可下載 Markdown。
+
+### 用指令
+
+```bash
+uv run enterprise-mind eval generate --kb 人資 -n 30 --name hr      # 出題
+uv run enterprise-mind eval run --name hr --chunking                 # 全部評測，含 Chunking 比較
+uv run enterprise-mind eval run --name hr --no-answers               # 只評檢索（幾秒鐘）
+```
+
+報告存在 `data/eval/reports/`（JSON＋Markdown），評測集存在 `data/eval/testsets/*.jsonl`，可以手動編輯或加進版控。
+
+### 指標說明
+
+| 指標 | 意思 |
+| --- | --- |
+| Hit@k | 標準答案的原文出處出現在前 k 名的比例 |
+| MRR@10 | 原文出處名次倒數的平均；越接近 1，代表越常排第一 |
+| 作答率 | 有答案的題目，系統沒有誤答「找不到」的比例 |
+| 拒答正確率 | 沒有答案的題目，系統正確回答「找不到」的比例 |
+| 引用率 | 作答時至少附一個來源的比例 |
+| 原文出處命中率 | 最後送進 LLM 的資料中包含原文出處的比例 |
+| Faithfulness | 回答裡的每個陳述能否在檢索內容中找到依據（幻覺越少越高） |
+| Answer Relevancy | 回答是否切題 |
+| Context Precision／Recall | 相關內容是否排在前面／標準答案需要的資訊是否都有被檢索到 |
+
+檢索命中是用「原文出處」做文字比對，不是比 chunk 編號，所以同一份評測集可以公平比較不同的切塊策略（出處被切成兩半時，只要大部分落在同一塊就算命中）。
+
+**注意**：自動出題的題目是從單一段落出的，比真實問題簡單，數字會偏高。正式比較前，建議人工檢查題目，並加入一些實際使用者會問的問題。RAGAS 用本機小模型當評審也會有誤差，適合用來比較不同設定，不適合當絕對分數。
 
 ## 疑難排解
 
@@ -236,7 +291,7 @@ uv run ruff check .
 uv run ruff format .
 ```
 
-測試使用 Qdrant 記憶體模式、假的 Ollama 客戶端與 Reranker、Huey 立即模式，涵蓋解析（Docling、掃描頁偵測、Excel、圖片 OCR）、切塊、上傳去重、更新版本、刪除、重新索引、失敗重試、BM25 斷詞、混合檢索、Rerank 門檻、引用解析、找不到時不呼叫 LLM、多輪改寫、串流 API 與對話紀錄。
+測試使用 Qdrant 記憶體模式、假的 Ollama 客戶端與 Reranker、Huey 立即模式，涵蓋解析（Docling、掃描頁偵測、Excel、圖片 OCR）、切塊、上傳去重、更新版本、刪除、重新索引、失敗重試、BM25 斷詞、混合檢索、Rerank 門檻、引用解析、找不到時不呼叫 LLM、多輪改寫、串流 API 與對話紀錄，以及三種切塊策略、自動出題、檢索與 Chunking 評測、回答評測（RAGAS 以假評審代替）。
 
 ### 從里程碑 1 升級
 
@@ -256,15 +311,16 @@ src/enterprise_mind/
 │   ├── office.py      # Word、Excel、圖片
 │   ├── ocr.py         # VLM OCR、ocrmac 備案、圖表描述
 │   └── base.py        # Block 資料結構、Markdown 轉區塊
-├── chunking.py        # 結構化切塊
+├── chunking.py        # 切塊策略：structure / recursive / fixed
 ├── sparse.py          # BM25 稀疏向量（jieba＋OpenCC）
 ├── vectorstore.py     # Qdrant（dense、sparse、混合檢索）
 ├── reranker.py        # bge-reranker-v2-m3
 ├── rag.py             # 問題改寫、檢索、Rerank、引用回答
 ├── ingest.py          # 入庫管線（狀態流轉）
 ├── tasks.py           # Huey 任務
-├── api/               # FastAPI（main.py 文件／知識庫，chat.py 問答）
-├── ui/                # Streamlit 前端（views/ 下三頁）
+├── evaluation/        # 評測：出題、命中判斷、檢索、Chunking 比較、回答＋RAGAS、報告
+├── api/               # FastAPI（main.py 文件／知識庫，chat.py 問答，evaluation.py 評測）
+├── ui/                # Streamlit 前端（views/ 下四頁）
 ├── launcher.py        # 一鍵啟動
-└── cli.py             # enterprise-mind [start] | api | worker | ui | check | download-models
+└── cli.py             # enterprise-mind [start] | api | worker | ui | check | download-models | eval
 ```

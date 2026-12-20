@@ -31,3 +31,14 @@ def ingest_task(doc_id: str) -> int:
 
 def enqueue_ingest(doc_id: str) -> None:
     ingest_task(doc_id)
+
+
+@huey.task()
+def eval_task(run_id: str) -> None:
+    from .evaluation.runner import run_job
+
+    run_job(run_id, get_services())
+
+
+def enqueue_eval(run_id: str) -> None:
+    eval_task(run_id)

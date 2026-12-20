@@ -6,14 +6,23 @@ import logging
 import time
 from pathlib import Path
 
-from .chunking import chunk_blocks
+from .chunking import make_chunks
 from .db import Document, DocumentStatus, session_scope
 from .parsing import parse_file
+from .parsing.base import save_parsed
 from .services import Services
 from .sparse import document_sparse
 from .vectorstore import DocMeta
 
 log = logging.getLogger(__name__)
+
+
+def parsed_path(settings, doc_id: str) -> Path:
+    return settings.parsed_dir / f"{doc_id}.json"
+
+
+def remove_parsed(settings, doc_id: str) -> None:
+    parsed_path(settings, doc_id).unlink(missing_ok=True)
 
 
 def _set_status(services: Services, doc_id: str, status: DocumentStatus, **fields) -> bool:
@@ -54,7 +63,13 @@ def ingest_document(doc_id: str, services: Services) -> int:
             _set_status(services, doc_id, DocumentStatus(stage), progress=detail)
 
         parsed = parse_file(path, settings, services.ocr, on_stage=on_stage, suffix=suffix)
-        chunks = chunk_blocks(parsed.blocks, settings.chunk_size, settings.chunk_overlap)
+        try:
+            save_parsed(parsed, parsed_path(settings, doc_id))
+        except OSError as exc:  # 快取失敗不影響入庫
+            log.warning("解析結果快取寫入失敗：%s", exc)
+        chunks = make_chunks(
+            parsed.blocks, settings.chunk_strategy, settings.chunk_size, settings.chunk_overlap
+        )
         if not chunks:
             raise ValueError("文件解析後沒有任何文字內容")
 
@@ -78,6 +93,7 @@ def ingest_document(doc_id: str, services: Services) -> int:
         )
         if not still_exists:  # 處理期間文件被刪除：清掉剛寫入的向量
             services.vectors.delete_document(doc_id)
+            remove_parsed(settings, doc_id)
             return 0
         log.info("%s 入庫完成：%d chunks，%.1fs", meta.filename, n, time.monotonic() - t0)
         return n

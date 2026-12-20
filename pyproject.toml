@@ -28,6 +28,11 @@ dependencies = [
 [project.scripts]
 enterprise-mind = "enterprise_mind.cli:main"
 
+[project.optional-dependencies]
+eval = [
+    "ragas>=0.4.4",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

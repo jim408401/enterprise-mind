@@ -15,11 +15,13 @@ from sqlalchemy.orm import Session
 from .. import __version__
 from ..config import Settings, get_settings
 from ..db import Document, DocumentStatus, KnowledgeBase, session_scope
+from ..ingest import remove_parsed
 from ..ollama import OllamaError
 from ..services import Services, get_services
 from ..storage import FileTooLarge, place_file, remove_file, save_stream
 from ..tasks import enqueue_ingest
 from .chat import router as chat_router
+from .evaluation import router as eval_router
 from .schemas import (
     ChunkOut,
     DocumentOut,
@@ -134,11 +136,14 @@ def get_kb(kb_id: str, db: DB) -> KnowledgeBaseOut:
 def delete_kb(kb_id: str, db: DB, svc: Svc) -> None:
     kb = _kb_or_404(db, kb_id)
     paths = [d.stored_path for d in kb.documents]
+    doc_ids = [d.id for d in kb.documents]
     svc.vectors.delete_kb(kb_id)
     db.delete(kb)
     db.flush()
     for p in paths:
         remove_file(p)
+    for d in doc_ids:
+        remove_parsed(svc.settings, d)
 
 
 # ---------------- 文件 ----------------
@@ -297,6 +302,7 @@ def delete_document(doc_id: str, db: DB, svc: Svc) -> None:
     db.delete(doc)
     db.flush()
     _remove_file_if_unused(db, path)
+    remove_parsed(svc.settings, doc_id)
 
 
 @app.post("/documents/{doc_id}/reindex", response_model=DocumentOut, status_code=202)
@@ -330,3 +336,4 @@ def reindex_knowledge_base(kb_id: str, db: DB) -> list[Document]:
 
 
 app.include_router(chat_router)
+app.include_router(eval_router)

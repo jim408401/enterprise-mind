@@ -8,6 +8,86 @@ import subprocess
 import sys
 
 
+def _resolve_kbs(names: list[str] | None, db_path) -> list[str]:
+    from sqlalchemy import or_, select
+
+    from .db import KnowledgeBase, session_scope
+
+    if not names:
+        return []
+    ids = []
+    with session_scope(db_path) as db:
+        for n in names:
+            kb = db.scalars(
+                select(KnowledgeBase).where(or_(KnowledgeBase.id == n, KnowledgeBase.name == n))
+            ).first()
+            if kb is None:
+                raise SystemExit(f"找不到知識庫：{n}")
+            ids.append(kb.id)
+    return ids
+
+
+def _eval(args) -> int:
+    """在目前的行程直接執行（不經過背景 worker），進度印在終端機。"""
+    from .db import EvalRun, session_scope
+    from .evaluation.runner import run_job
+    from .services import get_services
+
+    svc = get_services()
+    kb_ids = _resolve_kbs(args.kb, svc.settings.db_path)
+    if args.eval_cmd == "generate":
+        kind = "generate"
+        opts = {"n": args.n, "n_negative": args.negative, "append": args.append}
+    else:
+        kind = "evaluate"
+        opts = {
+            "retrieval": not args.no_retrieval,
+            "chunking": args.chunking,
+            "answers": not args.no_answers,
+            "ragas": not args.no_ragas,
+        }
+    with session_scope(svc.settings.db_path) as db:
+        run = EvalRun(kind=kind, testset=args.name, kb_ids=kb_ids, options=opts, created_by="cli")
+        db.add(run)
+        db.flush()
+        run_id = run.id
+
+    import threading
+    import time
+
+    done = threading.Event()
+
+    def watch() -> None:
+        last = None
+        while not done.is_set():
+            with session_scope(svc.settings.db_path) as db:
+                p = db.get(EvalRun, run_id).progress
+            if p and p != last:
+                print(f"  {p}", flush=True)
+                last = p
+            time.sleep(1)
+
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    run_job(run_id, svc)
+    done.set()
+    t.join(timeout=2)
+    with session_scope(svc.settings.db_path) as db:
+        run = db.get(EvalRun, run_id)
+        status, error, summary = run.status, run.error, run.summary
+    if status != "done":
+        print(f"✗ 失敗：{error}")
+        return 1
+    if kind == "generate":
+        print(f"✓ 已產生 {summary['generated']} 題，評測集「{args.name}」共 {summary['total']} 題")
+        print(f"  檔案：{svc.settings.eval_dir / 'testsets' / (args.name + '.jsonl')}")
+    else:
+        md = svc.settings.eval_dir / "reports" / f"{run_id}.md"
+        print(md.read_text(encoding="utf-8"))
+        print(f"\n報告已存到 {md}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="enterprise-mind")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -31,6 +111,22 @@ def main(argv: list[str] | None = None) -> int:
     p_ui.add_argument("--headless", action="store_true", help="不要自動開啟瀏覽器")
 
     sub.add_parser("check", help="檢查 Ollama 模型與 Qdrant 連線")
+
+    p_eval = sub.add_parser("eval", help="評測：出題、檢索／Chunking／回答評測")
+    eval_sub = p_eval.add_subparsers(dest="eval_cmd", required=True)
+    p_gen = eval_sub.add_parser("generate", help="從知識庫自動出題")
+    p_gen.add_argument("--kb", action="append", required=True, help="知識庫名稱或 id，可重複")
+    p_gen.add_argument("--name", default="default", help="評測集名稱")
+    p_gen.add_argument("-n", type=int, default=20, help="有答案的題數")
+    p_gen.add_argument("--negative", type=int, default=3, help="知識庫沒有答案的題數")
+    p_gen.add_argument("--append", action="store_true", help="加到既有評測集後面")
+    p_run = eval_sub.add_parser("run", help="執行評測並輸出報告")
+    p_run.add_argument("--name", default="default", help="評測集名稱")
+    p_run.add_argument("--kb", action="append", help="限定知識庫（預設用題目所屬的知識庫）")
+    p_run.add_argument("--no-retrieval", action="store_true", help="略過檢索評測")
+    p_run.add_argument("--chunking", action="store_true", help="比較 Chunking 策略（較久）")
+    p_run.add_argument("--no-answers", action="store_true", help="略過回答評測")
+    p_run.add_argument("--no-ragas", action="store_true", help="回答評測不跑 RAGAS")
     sub.add_parser("download-models", help="下載 Reranker 與 Docling 模型（之後可完全離線）")
 
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -60,13 +156,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "worker":
         # 上次被中斷、卡在處理中的文件重新排入佇列
+        from .evaluation.runner import recover_interrupted_runs
         from .ingest import recover_interrupted
         from .services import get_services
-        from .tasks import enqueue_ingest
+        from .tasks import enqueue_eval, enqueue_ingest
 
         for doc_id in recover_interrupted(get_services()):
             logging.info("重新排入上次中斷的文件 %s", doc_id)
             enqueue_ingest(doc_id)
+        for run_id in recover_interrupted_runs(get_services()):
+            logging.info("重新排入上次中斷的評測 %s", run_id)
+            enqueue_eval(run_id)
         cmd = [
             sys.executable,
             "-m",
@@ -128,6 +228,9 @@ def main(argv: list[str] | None = None) -> int:
         if rc == 0:
             print(f"完成。請在 .env 設定 EM_DOCLING_ARTIFACTS_PATH={target}")
         return rc
+
+    if args.cmd == "eval":
+        return _eval(args)
 
     if args.cmd == "check":
         from .ollama import OllamaError

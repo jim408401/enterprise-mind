@@ -130,3 +130,33 @@ def _strip_code_fence(text: str) -> str:
         if t.rstrip().endswith("```"):
             t = t.rstrip()[:-3]
     return t
+
+
+def save_parsed(parsed: ParsedDocument, path) -> None:
+    """把解析結果存成 JSON，供重新切塊或評測使用。"""
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "num_pages": parsed.num_pages,
+        "ocr_pages": parsed.ocr_pages,
+        "blocks": [{**asdict(b), "kind": b.kind.value} for b in parsed.blocks],
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_parsed(path) -> ParsedDocument | None:
+    import json
+    from pathlib import Path
+
+    path = Path(path)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    blocks = [Block(**{**b, "kind": BlockKind(b["kind"])}) for b in data.get("blocks", [])]
+    return ParsedDocument(blocks, data.get("num_pages"), data.get("ocr_pages", 0))

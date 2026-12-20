@@ -138,6 +138,25 @@ class Message(Base):
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
 
+class EvalRun(Base):
+    """評測工作（出題或評測），在背景 worker 執行。"""
+
+    __tablename__ = "eval_runs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String(20))  # generate | evaluate
+    testset: Mapped[str] = mapped_column(String(100))
+    kb_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
+    progress: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 主要數字，列表用
+    created_by: Mapped[str] = mapped_column(String(200), default="anonymous")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 @lru_cache
 def get_engine(db_path: Path) -> Engine:
     engine = create_engine(
