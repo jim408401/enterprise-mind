@@ -56,6 +56,8 @@ ollama pull bge-m3
 
 ### 2. 安裝專案
 
+> ⚠️ 不要把專案放在 `~/Desktop` 或 `~/Documents`。如果有開 iCloud「桌面與文件」同步，iCloud 會把 `.venv` 裡的檔案標成隱藏，導致 `ModuleNotFoundError: No module named 'enterprise_mind'`；SQLite 資料庫放在同步資料夾也容易損壞。建議放在 `~/Projects` 之類不同步的位置。
+
 ```bash
 git clone https://github.com/jim408401/enterprise-mind.git
 cd enterprise-mind
@@ -200,6 +202,29 @@ Qdrant payload：`text`、`document_id`、`kb_id`、`filename`、`page_start`、
 | `EM_SCANNED_PAGE_MIN_CHARS` | `20` | PDF 頁面文字少於此字數視為掃描頁 |
 | `EM_CHUNK_SIZE` / `EM_CHUNK_OVERLAP` | `800` / `120` | 切塊大小（字元） |
 | `EM_MAX_UPLOAD_MB` | `200` | 單檔上限 |
+
+## 疑難排解
+
+**`ModuleNotFoundError: No module named 'enterprise_mind'`**
+
+專案放在 iCloud 同步的資料夾（桌面、文件）裡，iCloud 會把 `.venv` 中的 `.pth` 檔標成隱藏，新版 Python 會略過它（[uv #16977](https://github.com/astral-sh/uv/issues/16977)）。把專案搬到不同步的位置：
+
+```bash
+docker compose down                       # 在舊位置先停掉 Qdrant
+mv ~/Desktop/Projects/enterprise-mind ~/Projects/
+cd ~/Projects/enterprise-mind
+rm -rf .venv && uv sync
+```
+
+暫時的解法是 `chflags -R nohidden .venv`，但下次 uv 重新安裝時又會發生。
+
+**`git pull` 顯示「偏離的分支」**
+
+本機的 main 有 GitHub 沒有的 commit。如果不需要保留：`git fetch origin && git reset --hard origin/main`（`.env`、`data/`、`.venv` 不受影響）。
+
+**文件一直停在處理中**
+
+處理到一半時中斷了 worker，下次執行 `uv run enterprise-mind` 時會自動重新處理。
 
 ## 開發
 
