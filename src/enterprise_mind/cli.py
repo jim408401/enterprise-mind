@@ -59,6 +59,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "worker":
+        # 上次被中斷、卡在處理中的文件重新排入佇列
+        from .ingest import recover_interrupted
+        from .services import get_services
+        from .tasks import enqueue_ingest
+
+        for doc_id in recover_interrupted(get_services()):
+            logging.info("重新排入上次中斷的文件 %s", doc_id)
+            enqueue_ingest(doc_id)
         cmd = [
             sys.executable,
             "-m",
