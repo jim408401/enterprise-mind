@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from ..db import DocumentStatus
 
@@ -42,6 +42,18 @@ class DocumentOut(BaseModel):
     uploaded_by: str
     created_at: datetime
     updated_at: datetime
+    index_config: dict | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def stale(self) -> bool:
+        """Indexed with another embedding model or chunking setting than the current one."""
+        from ..config import get_settings
+        from ..ingest import needs_reindex
+
+        return self.status == DocumentStatus.READY and needs_reindex(
+            self.index_config, get_settings()
+        )
 
 
 class UploadResult(BaseModel):
@@ -68,7 +80,7 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=50)
 
 
-# ---------------- 問答 ----------------
+# ---------------- Chat ----------------
 
 
 class SourceOut(BaseModel):
@@ -90,7 +102,7 @@ class SourceOut(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     conversation_id: str | None = None
-    # None：沿用對話先前的設定（新對話＝全部知識庫）；[]：全部知識庫
+    # None: keep the conversation's previous scope (new chat = all); []: all knowledge bases
     kb_ids: list[str] | None = None
     user: str = "anonymous"
 
@@ -121,7 +133,7 @@ class MessageOut(BaseModel):
 
 
 class FeedbackIn(BaseModel):
-    rating: int | None = Field(default=None, ge=0, le=1)  # 1 有幫助、0 沒幫助、None 取消
+    rating: int | None = Field(default=None, ge=0, le=1)  # 1 helpful, 0 not helpful, None clears
 
 
 class ConversationOut(BaseModel):

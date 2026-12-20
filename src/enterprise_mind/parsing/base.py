@@ -1,4 +1,4 @@
-"""解析結果的共用資料結構與 Markdown 轉區塊工具。"""
+"""Shared parse-result types and Markdown-to-block helpers."""
 
 from __future__ import annotations
 
@@ -13,20 +13,20 @@ class BlockKind(StrEnum):
     TEXT = "text"
     LIST = "list"
     TABLE = "table"
-    FIGURE = "figure"  # 圖片／圖表的 VLM 描述
+    FIGURE = "figure"  # VLM description of a picture / chart
 
 
 @dataclass
 class Block:
-    """文件中的一個結構單元。"""
+    """One structural unit of a document."""
 
     kind: BlockKind
     text: str
-    page: int | None = None  # 1 起算；Word 等無頁碼格式為 None
-    headings: list[str] = field(default_factory=list)  # 所屬章節路徑（不含自己）
-    level: int = 0  # 標題層級，僅 HEADING 使用
-    sheet: str | None = None  # Excel 工作表名稱
-    ocr: bool = False  # 是否來自 OCR
+    page: int | None = None  # 1-based; None for formats without pages (e.g. Word)
+    headings: list[str] = field(default_factory=list)  # section path (excluding itself)
+    level: int = 0  # heading level, HEADING only
+    sheet: str | None = None  # Excel sheet name
+    ocr: bool = False  # produced by OCR
 
 
 @dataclass
@@ -36,8 +36,8 @@ class ParsedDocument:
     ocr_pages: int = 0
 
 
-# 解析過程回報階段（parsing / ocr / describing）與細節進度（例如「第 3/12 頁」），
-# 讓背景任務更新文件狀態
+# Parsers report their stage (parsing / ocr / describing) and detail (e.g. "page 3/12")
+# so the background task can update the document status
 StageCallback = Callable[..., None]
 
 
@@ -56,7 +56,7 @@ def markdown_to_blocks(
     base_headings: list[str] | None = None,
     ocr: bool = False,
 ) -> list[Block]:
-    """把 VLM 輸出的 Markdown 拆成結構化區塊，並維護章節路徑。"""
+    """Split VLM Markdown output into structured blocks, tracking the section path."""
 
     blocks: list[Block] = []
     stack: list[tuple[int, str]] = []  # (level, title)
@@ -106,7 +106,7 @@ def markdown_to_blocks(
             kind = BlockKind.TABLE
         elif _LIST_RE.match(line):
             kind = BlockKind.LIST
-        elif line.strip().startswith(("[圖表說明]", "[圖表描述]")):
+        elif line.strip().startswith(("[Figure]", "[圖表說明]", "[圖表描述]")):  # legacy too
             kind = BlockKind.FIGURE
         else:
             kind = (
@@ -123,7 +123,7 @@ def markdown_to_blocks(
 
 
 def _strip_code_fence(text: str) -> str:
-    """模型偶爾會把輸出包在 ```markdown ... ``` 裡，去掉外層圍欄。"""
+    """Models sometimes wrap output in ```markdown ... ```; strip the fence."""
     t = text.strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[1] if "\n" in t else ""
@@ -132,8 +132,11 @@ def _strip_code_fence(text: str) -> str:
     return t
 
 
-def save_parsed(parsed: ParsedDocument, path) -> None:
-    """把解析結果存成 JSON，供重新切塊或評測使用。"""
+def save_parsed(parsed: ParsedDocument, path, signature: dict | None = None) -> None:
+    """Store a parse result as JSON for re-chunking and evaluation.
+
+    `signature` records the settings that affect parsing; a later load with a
+    different signature is treated as a cache miss."""
     import json
     from dataclasses import asdict
     from pathlib import Path
@@ -141,6 +144,7 @@ def save_parsed(parsed: ParsedDocument, path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
+        "signature": signature or {},
         "num_pages": parsed.num_pages,
         "ocr_pages": parsed.ocr_pages,
         "blocks": [{**asdict(b), "kind": b.kind.value} for b in parsed.blocks],
@@ -150,13 +154,18 @@ def save_parsed(parsed: ParsedDocument, path) -> None:
     tmp.replace(path)
 
 
-def load_parsed(path) -> ParsedDocument | None:
+def load_parsed(path, signature: dict | None = None) -> ParsedDocument | None:
     import json
     from pathlib import Path
 
     path = Path(path)
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if signature is not None and data.get("signature") != signature:
+        return None
     blocks = [Block(**{**b, "kind": BlockKind(b["kind"])}) for b in data.get("blocks", [])]
     return ParsedDocument(blocks, data.get("num_pages"), data.get("ocr_pages", 0))

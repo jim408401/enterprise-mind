@@ -1,4 +1,4 @@
-"""檢索評測：Hit@k、MRR，並比較 dense／BM25／混合／混合＋Rerank。"""
+"""Retrieval evaluation: Hit@k and MRR across dense / BM25 / hybrid / hybrid + rerank."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from ..services import Services
 from ..sparse import query_sparse
 from ..vectorstore import VectorStore
 from .matching import is_relevant
-from .modes import MODES, best_mode  # noqa: F401 - best_mode 供其他模組沿用
+from .modes import MODES, best_mode  # noqa: F401 - re-exported
 from .testset import TestItem
 
 KS = (1, 3, 5, 10)
 
 
 def available_modes(services: Services, modes: Sequence[str] | None = None) -> list[str]:
-    """Rerank 關閉時不評「混合＋Rerank」，避免和混合檢索重複又誤導。"""
+    """Skip hybrid + rerank when reranking is off (it would duplicate hybrid)."""
     modes = list(modes or MODES)
     if not services.settings.rerank_enabled:
         modes = [m for m in modes if m != "hybrid_rerank"]
@@ -31,7 +31,7 @@ class ModeResult:
     hits: dict[int, int] = field(default_factory=lambda: {k: 0 for k in KS})
     rr_sum: float = 0.0
     latency_ms: float = 0.0
-    ranks: list[int | None] = field(default_factory=list)  # 每題第一個命中的名次
+    ranks: list[int | None] = field(default_factory=list)  # rank of the first hit per item
 
     def add(self, rank: int | None, ms: float) -> None:
         self.n += 1
@@ -59,7 +59,7 @@ class ModeResult:
 def _rank_lists(
     services: Services, vectors: VectorStore, query: str, kb_ids: Sequence[str] | None, modes
 ) -> dict[str, tuple[list[dict], float]]:
-    """回傳每種模式的排序結果（payload 清單）與耗時（毫秒）。"""
+    """Ranked payloads and latency (ms) per mode."""
     s = services.settings
     out: dict[str, tuple[list[dict], float]] = {}
     t0 = time.perf_counter()
@@ -109,7 +109,7 @@ def evaluate_retrieval(
     on_progress: Callable[[str], None] | None = None,
     label: str = "",
 ) -> dict:
-    """只評有 evidence 的題目（無解題與沒有原文出處的題目略過）。"""
+    """Only items with evidence count (unanswerable items and items without evidence are skipped)."""
     vectors = vectors or services.vectors
     modes = available_modes(services, modes)
     progress = on_progress or (lambda _m: None)
@@ -117,7 +117,7 @@ def evaluate_retrieval(
     results = {m: ModeResult(m) for m in modes}
     per_item: list[dict] = []
     for i, it in enumerate(usable, start=1):
-        progress(f"{label}檢索評測 {i}/{len(usable)}")
+        progress(f"{label}Retrieval test {i}/{len(usable)}")
         lists = _rank_lists(services, vectors, it.question, kb_ids, modes)
         row: dict = {"id": it.id, "question": it.question}
         for mode, (payloads, ms) in lists.items():

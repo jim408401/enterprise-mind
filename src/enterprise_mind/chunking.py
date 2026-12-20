@@ -1,16 +1,16 @@
-"""切塊策略。
+"""Chunking strategies.
 
-提供三種策略，可用 EM_CHUNK_STRATEGY 切換，評測時也會拿來互相比較：
-- structure（預設）：依文件結構切分，見下方說明
-- recursive：遞迴字元切分（段落 → 換行 → 句子 → 字元），類似 LangChain 的
-  RecursiveCharacterTextSplitter，不看章節邊界
-- fixed：固定長度＋重疊的滑動視窗，完全不看結構
+Three strategies, selectable in Settings (chunk_strategy) and compared by the evaluation:
+- structure (default): follows the document structure, see below
+- recursive: recursive character splitting (paragraph → line → sentence → character),
+  like LangChain's RecursiveCharacterTextSplitter; ignores section boundaries
+- fixed: fixed-size sliding window with overlap; ignores structure entirely
 
-structure 策略的原則：
-- 遇到標題就開新塊，chunk 不跨章節，引用時章節資訊才準確
-- Excel 不跨工作表
-- 同一章節內的段落、條列、表格依序合併，直到接近 chunk_size
-- 超長段落依句子切開並保留重疊；超長表格依列切開並重複表頭
+The structure strategy:
+- a heading starts a new chunk, so chunks never span sections and citations stay precise
+- Excel chunks never span worksheets
+- paragraphs, lists and tables within a section are merged until close to chunk_size
+- long paragraphs are split by sentence with overlap; long tables by row, repeating the header
 """
 
 from __future__ import annotations
@@ -39,10 +39,10 @@ class Chunk:
         return " > ".join(self.headings)
 
     def embedding_text(self, filename: str) -> str:
-        """送進 embedding 的文字：加上檔名與章節，讓向量帶有上下文。"""
-        head = [f"文件：{filename}"]
+        """Text sent to the embedding model: file name and section give the vector context."""
+        head = [f"File: {filename}"]
         if self.section:
-            head.append(f"章節：{self.section}")
+            head.append(f"Section: {self.section}")
         return "\n".join(head) + "\n\n" + self.text
 
 
@@ -59,7 +59,7 @@ def split_long_text(text: str, size: int, overlap: int) -> list[str]:
         return [text]
     pieces: list[str] = []
     for sent in split_sentences(text):
-        # 沒有標點的超長句子直接硬切
+        # hard-cut very long runs without punctuation
         while len(sent) > size:
             pieces.append(sent[:size])
             sent = sent[size:]
@@ -81,7 +81,7 @@ def split_long_text(text: str, size: int, overlap: int) -> list[str]:
 
 def split_table(md: str, size: int) -> list[str]:
     lines = md.strip().splitlines()
-    # 找出 Markdown 表頭（含分隔列）；表格前若有標題說明文字一併視為表頭
+    # find the Markdown table header (with separator row); a caption line before it counts too
     sep = next((i for i, ln in enumerate(lines) if re.match(r"^\s*\|?\s*:?-{3,}", ln)), None)
     if sep is None or len(md) <= size:
         return [md] if len(md) <= size else split_long_text(md, size, 0)
@@ -103,7 +103,7 @@ def split_table(md: str, size: int) -> list[str]:
 
 
 def _section_after(blocks: list[Block]) -> list[str]:
-    """一串區塊開頭的標題決定章節路徑：取最後一個開頭標題（含其本身）。"""
+    """Leading headings of a block run decide the section path (the last leading heading wins)."""
     path = list(blocks[0].headings) if blocks else []
     for b in blocks:
         if b.kind != BlockKind.HEADING:
@@ -161,7 +161,7 @@ def chunk_blocks(blocks: list[Block], chunk_size: int = 800, overlap: int = 120)
         if not block.text.strip():
             continue
 
-        # 換工作表 → 新塊
+        # new worksheet → new chunk
         if cur.blocks and block.sheet != cur.blocks[-1].sheet:
             flush()
 
@@ -174,7 +174,7 @@ def chunk_blocks(blocks: list[Block], chunk_size: int = 800, overlap: int = 120)
         pending = list(cur.blocks) if cur.only_headings else []
         section = _section_after(cur.blocks) if cur.blocks else list(block.headings)
 
-        # 超長區塊：拆成多塊，第一塊帶上前面的標題
+        # oversized block: split it; the first piece carries the preceding headings
         if len(block.text) > chunk_size:
             if not pending:
                 flush()
@@ -191,7 +191,7 @@ def chunk_blocks(blocks: list[Block], chunk_size: int = 800, overlap: int = 120)
                 flush()
             continue
 
-        # 目前的塊放不下 → 開新塊，沿用同章節路徑
+        # current chunk is full → start a new one with the same section path
         if cur.blocks and not pending and cur.length + len(block.text) > chunk_size:
             flush()
             cur.add(_clone(block, block.text, headings=section))
@@ -218,8 +218,8 @@ def _clone(block: Block, text: str, headings: list[str] | None = None) -> Block:
 
 
 # ---------------------------------------------------------------------------
-# recursive / fixed：先把所有區塊攤平成一段文字，再依策略切出區間，
-# 最後用區間對回原始區塊，補上頁碼、章節等 metadata。
+# recursive / fixed: flatten all blocks into one text, cut it into spans, then map the
+# spans back to the original blocks to recover page and section metadata.
 # ---------------------------------------------------------------------------
 
 ChunkStrategy = Literal["structure", "recursive", "fixed"]
@@ -278,7 +278,7 @@ def _chunk_from_range(text: str, spans: list[_Span], start: int, end: int) -> Ch
 
 
 def _split_range(text: str, start: int, end: int, size: int, seps: Sequence[str]) -> list[tuple]:
-    """把 [start, end) 切成每段不超過 size 的連續區間；分隔符號留在前一段的結尾。"""
+    """Split [start, end) into contiguous spans of at most `size`; separators stay at the end of the previous span."""
     if end - start <= size:
         return [(start, end)]
     for i, sep in enumerate(seps):
@@ -302,7 +302,7 @@ def _split_range(text: str, start: int, end: int, size: int, seps: Sequence[str]
 
 
 def _merge_ranges(pieces: list[tuple[int, int]], size: int, overlap: int) -> list[tuple]:
-    """把小區間合併到接近 size；新的一塊從上一塊結尾往回帶入不超過 overlap 的區間。"""
+    """Merge small spans up to about `size`; each new chunk re-includes up to `overlap` from the end of the previous one."""
     chunks: list[tuple[int, int]] = []
     cur: list[tuple[int, int]] = []
     for p in pieces:
@@ -354,4 +354,4 @@ def make_chunks(
         return chunk_recursive(blocks, chunk_size, overlap)
     if strategy == "fixed":
         return chunk_fixed(blocks, chunk_size, overlap)
-    raise ValueError(f"未知的切塊策略：{strategy}（可用：{', '.join(STRATEGIES)}）")
+    raise ValueError(f"Unknown chunking strategy: {strategy} (available: {', '.join(STRATEGIES)})")

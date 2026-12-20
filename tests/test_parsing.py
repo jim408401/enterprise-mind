@@ -91,7 +91,7 @@ def test_parse_pdf_routes_scanned_pages_to_ocr(tmp_path, settings, monkeypatch):
 
     assert parsed.num_pages == 3 and parsed.ocr_pages == 1
     assert ocr.ocr_calls == 1
-    assert ("ocr", "第 1/1 頁") in stages
+    assert ("ocr", "page 1/1") in stages
     page3 = [b for b in parsed.blocks if b.page == 3]
     assert page3 and all(b.ocr for b in page3)
     # 掃描頁延續前一頁的章節路徑
@@ -163,5 +163,5 @@ def test_picture_description_reports_progress(settings):
         blocks = docling_to_blocks(doc, settings, ocr, on_stage=lambda *a: stages.append(a))
     finally:
         PictureItem.get_image = orig
-    assert stages == [("describing", "1/2 張"), ("describing", "2/2 張")]
+    assert stages == [("describing", "1/2 pictures"), ("describing", "2/2 pictures")]
     assert sum(b.kind == BlockKind.FIGURE for b in blocks) == 2

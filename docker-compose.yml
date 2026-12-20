@@ -7,6 +7,6 @@ services:
       - "127.0.0.1:6333:6333" # REST
       - "127.0.0.1:6334:6334" # gRPC
     environment:
-      QDRANT__TELEMETRY_DISABLED: "true" # 完全離線，不回傳遙測
+      QDRANT__TELEMETRY_DISABLED: "true" # stay offline, no telemetry
     volumes:
       - ./data/qdrant:/qdrant/storage

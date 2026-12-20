@@ -1,9 +1,10 @@
-"""FastAPI：知識庫、文件上傳／狀態／刪除／重新索引。"""
+"""FastAPI app: knowledge bases and documents (upload, status, delete, re-index)."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -15,8 +16,7 @@ from sqlalchemy.orm import Session
 from .. import __version__
 from ..config import Settings, get_settings
 from ..db import Document, DocumentStatus, KnowledgeBase, session_scope
-from ..ingest import remove_parsed
-from ..ollama import OllamaError
+from ..ingest import BUSY, remove_parsed
 from ..services import Services, get_services
 from ..storage import FileTooLarge, place_file, remove_file, save_stream
 from ..tasks import enqueue_ingest
@@ -29,17 +29,29 @@ from .schemas import (
     KnowledgeBaseOut,
     UploadResult,
 )
+from .system import router as system_router
 
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="enterprise-mind", version=__version__)
 
-_BUSY = (
-    DocumentStatus.PARSING,
-    DocumentStatus.OCR,
-    DocumentStatus.DESCRIBING,
-    DocumentStatus.EMBEDDING,
-)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    embedded = settings.qdrant_local and not settings.huey_immediate
+    if embedded:
+        from ..worker import start_embedded
+
+        start_embedded()
+    yield
+    if embedded:
+        from ..worker import stop_embedded
+
+        stop_embedded()
+
+
+app = FastAPI(title="enterprise-mind", version=__version__, lifespan=lifespan)
+
+_BUSY = BUSY
 
 
 def get_db(settings: Annotated[Settings, Depends(get_settings)]) -> Iterator[Session]:
@@ -55,14 +67,14 @@ Cfg = Annotated[Settings, Depends(get_settings)]
 def _kb_or_404(db: Session, kb_id: str) -> KnowledgeBase:
     kb = db.get(KnowledgeBase, kb_id)
     if kb is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到知識庫")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Knowledge base not found")
     return kb
 
 
 def _doc_or_404(db: Session, doc_id: str) -> Document:
     doc = db.get(Document, doc_id)
     if doc is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到文件")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found")
     return doc
 
 
@@ -74,32 +86,7 @@ def _remove_file_if_unused(db: Session, path: str, exclude_id: str | None = None
         remove_file(path)
 
 
-# ---------------- 系統 ----------------
-
-
-@app.get("/health")
-def health(svc: Svc) -> dict:
-    result: dict = {"status": "ok", "version": __version__}
-    try:
-        models = svc.ollama.ping()
-        result["ollama"] = {
-            "ok": True,
-            "vlm_model": any(m.startswith(svc.settings.vlm_model) for m in models),
-            "embed_model": any(m.startswith(svc.settings.embed_model) for m in models),
-        }
-    except OllamaError as exc:
-        result["ollama"] = {"ok": False, "error": str(exc)}
-        result["status"] = "degraded"
-    try:
-        svc.vectors.ensure_collection()
-        result["qdrant"] = {"ok": True}
-    except Exception as exc:  # noqa: BLE001
-        result["qdrant"] = {"ok": False, "error": str(exc)}
-        result["status"] = "degraded"
-    return result
-
-
-# ---------------- 知識庫 ----------------
+# ---------------- Knowledge bases ----------------
 
 
 def _kb_out(db: Session, kb: KnowledgeBase) -> KnowledgeBaseOut:
@@ -117,7 +104,9 @@ def create_kb(body: KnowledgeBaseCreate, db: DB) -> KnowledgeBaseOut:
         db.flush()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status.HTTP_409_CONFLICT, f"知識庫名稱「{body.name}」已存在") from exc
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"A knowledge base named '{body.name}' already exists"
+        ) from exc
     return _kb_out(db, kb)
 
 
@@ -137,7 +126,7 @@ def delete_kb(kb_id: str, db: DB, svc: Svc) -> None:
     kb = _kb_or_404(db, kb_id)
     paths = [d.stored_path for d in kb.documents]
     doc_ids = [d.id for d in kb.documents]
-    svc.vectors.delete_kb(kb_id)
+    svc.vectors.delete_everywhere(kb_id=kb_id)
     db.delete(kb)
     db.flush()
     for p in paths:
@@ -146,7 +135,7 @@ def delete_kb(kb_id: str, db: DB, svc: Svc) -> None:
         remove_parsed(svc.settings, d)
 
 
-# ---------------- 文件 ----------------
+# ---------------- Documents ----------------
 
 
 @app.post("/knowledge-bases/{kb_id}/documents", response_model=list[UploadResult])
@@ -154,7 +143,7 @@ def upload_documents(
     kb_id: str,
     db: DB,
     cfg: Cfg,
-    files: Annotated[list[UploadFile], File(description="可多檔")],
+    files: Annotated[list[UploadFile], File(description="One or more files")],
     uploaded_by: Annotated[str, Form()] = "anonymous",
 ) -> list[UploadResult]:
     _kb_or_404(db, kb_id)
@@ -169,7 +158,7 @@ def upload_documents(
                 UploadResult(
                     filename=filename,
                     action="rejected",
-                    message=f"不支援的格式 {suffix or '(無副檔名)'}，支援：{', '.join(cfg.allowed_extensions)}",
+                    message=f"Unsupported file type {suffix or '(none)'}; allowed: {', '.join(cfg.allowed_extensions)}",
                 )
             )
             continue
@@ -182,10 +171,10 @@ def upload_documents(
             continue
         if size == 0:
             tmp.unlink(missing_ok=True)
-            results.append(UploadResult(filename=filename, action="rejected", message="空白檔案"))
+            results.append(UploadResult(filename=filename, action="rejected", message="Empty file"))
             continue
 
-        # 1) 同知識庫已有相同內容 → 略過（若上次失敗則重新排入佇列）
+        # 1) Same content already in this knowledge base: skip (retry if it failed last time)
         same = db.scalar(
             select(Document).where(Document.kb_id == kb_id, Document.content_hash == digest)
         )
@@ -198,7 +187,7 @@ def upload_documents(
                     UploadResult(
                         filename=filename,
                         action="requeued",
-                        message="上次處理失敗，已重新排入佇列",
+                        message="Failed last time; queued again",
                         document=DocumentOut.model_validate(same),
                     )
                 )
@@ -207,7 +196,7 @@ def upload_documents(
                     UploadResult(
                         filename=filename,
                         action="duplicate",
-                        message=f"內容與「{same.filename}」相同，已略過",
+                        message=f"Same content as {same.filename}; skipped",
                         document=DocumentOut.model_validate(same),
                     )
                 )
@@ -215,7 +204,7 @@ def upload_documents(
 
         dest = place_file(tmp, cfg.upload_dir, kb_id, digest, suffix)
 
-        # 2) 同檔名、不同內容 → 視為新版本，更新原紀錄並重新索引
+        # 2) Same name, new content: a new version, so update the record and re-index
         old = db.scalar(
             select(Document).where(Document.kb_id == kb_id, Document.filename == filename)
         )
@@ -232,13 +221,13 @@ def upload_documents(
                 UploadResult(
                     filename=filename,
                     action="updated",
-                    message="同名檔案已更新為新版本",
+                    message="Replaced the earlier version",
                     document=DocumentOut.model_validate(old),
                 )
             )
             continue
 
-        # 3) 新文件
+        # 3) New document
         doc = Document(
             kb_id=kb_id,
             filename=filename,
@@ -256,11 +245,11 @@ def upload_documents(
             )
         )
 
-    # 先提交，背景任務才讀得到資料
+    # Commit first so the background job can see the rows
     db.commit()
     for doc_id in to_enqueue:
         enqueue_ingest(doc_id)
-    # 立即模式（測試）下任務已跑完，回傳最新狀態
+    # In immediate mode (tests) jobs already ran: return the fresh status
     for r in results:
         if r.document is not None:
             db.expire_all()
@@ -298,7 +287,7 @@ def get_document_chunks(doc_id: str, db: DB, svc: Svc) -> list[dict]:
 def delete_document(doc_id: str, db: DB, svc: Svc) -> None:
     doc = _doc_or_404(db, doc_id)
     path = doc.stored_path
-    svc.vectors.delete_document(doc_id)
+    svc.vectors.delete_everywhere(document_id=doc_id)
     db.delete(doc)
     db.flush()
     _remove_file_if_unused(db, path)
@@ -309,7 +298,7 @@ def delete_document(doc_id: str, db: DB, svc: Svc) -> None:
 def reindex_document(doc_id: str, db: DB) -> Document:
     doc = _doc_or_404(db, doc_id)
     if doc.status in _BUSY:
-        raise HTTPException(status.HTTP_409_CONFLICT, "文件處理中，請稍後再試")
+        raise HTTPException(status.HTTP_409_CONFLICT, "The document is being processed")
     doc.status, doc.error = DocumentStatus.QUEUED, None
     db.commit()
     enqueue_ingest(doc_id)
@@ -319,7 +308,7 @@ def reindex_document(doc_id: str, db: DB) -> Document:
 
 @app.post("/knowledge-bases/{kb_id}/reindex", response_model=list[DocumentOut], status_code=202)
 def reindex_knowledge_base(kb_id: str, db: DB) -> list[Document]:
-    """整個知識庫重新索引（例如調整切塊參數、或升級後補齊 BM25 索引）。"""
+    """Re-index every document of a knowledge base."""
     _kb_or_404(db, kb_id)
     docs = [
         d
@@ -335,5 +324,6 @@ def reindex_knowledge_base(kb_id: str, db: DB) -> list[Document]:
     return list(db.scalars(select(Document).where(Document.kb_id == kb_id)).all())
 
 
+app.include_router(system_router)
 app.include_router(chat_router)
 app.include_router(eval_router)

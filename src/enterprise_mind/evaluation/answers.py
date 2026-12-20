@@ -1,4 +1,4 @@
-"""回答評測：實際跑完整問答管線，計算拒答正確率、引用率，再交給 RAGAS 評分。"""
+"""Answer evaluation: run the full pipeline, measure refusals and citations, then score with RAGAS."""
 
 from __future__ import annotations
 
@@ -33,12 +33,12 @@ def evaluate_answers(
     engine = RagEngine(services)
     rows: list[dict] = []
     for i, it in enumerate(items, start=1):
-        progress(f"產生回答 {i}/{len(items)}")
+        progress(f"Answering {i}/{len(items)}")
         t0 = time.perf_counter()
         try:
             ans = engine.answer(it.question, kb_ids=kb_ids)
-        except Exception as exc:  # noqa: BLE001 - 單題失敗照樣記錄
-            log.warning("回答失敗：%s", exc)
+        except Exception as exc:  # noqa: BLE001 - record per-item failures
+            log.warning("Answer failed: %s", exc)
             rows.append({"id": it.id, "question": it.question, "error": str(exc)})
             continue
         rows.append(
@@ -74,15 +74,15 @@ def evaluate_answers(
         "errors": len(rows) - len(ok),
         "answerable": len(pos),
         "unanswerable": len(neg),
-        # 有答案的題目，系統有作答（沒有誤答「找不到」）的比例
+        # answerable items the system answered (instead of wrongly saying not found)
         "answer_rate": len(answered) / len(pos) if pos else None,
-        # 沒答案的題目，系統正確回答「找不到」的比例
+        # unanswerable items the system correctly declined
         "refusal_accuracy": sum(1 for r in neg if not r["found"]) / len(neg) if neg else None,
-        # 有作答的回答中，至少附一個引用的比例
+        # answered items with at least one citation
         "citation_rate": (
             sum(1 for r in answered if r["cited"]) / len(answered) if answered else None
         ),
-        # 標準答案的原文出處，有出現在最後送進 LLM 的資料裡的比例
+        # items whose evidence reached the LLM context
         "context_hit_rate": _avg(
             [
                 1.0 if r["evidence_retrieved"] else 0.0
@@ -106,10 +106,10 @@ def evaluate_answers(
         except RagasUnavailable as exc:
             ragas_note = str(exc)
         except Exception as exc:  # noqa: BLE001
-            log.exception("RAGAS 評分失敗")
-            ragas_note = f"RAGAS 評分失敗：{exc}"
+            log.exception("RAGAS scoring failed")
+            ragas_note = f"RAGAS scoring failed: {exc}"
     elif use_ragas:
-        ragas_note = "沒有可評分的回答（所有題目都回答找不到）"
+        ragas_note = "Nothing to score: every question was answered with not found"
     if ragas_note:
         summary["ragas_note"] = ragas_note
     return {"summary": summary, "rows": rows}

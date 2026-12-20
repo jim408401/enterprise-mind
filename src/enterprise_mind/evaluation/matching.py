@@ -1,7 +1,7 @@
-"""判斷檢索到的 chunk 是否包含標準答案的原文出處（evidence）。
+"""Decide whether a retrieved chunk contains an item's evidence.
 
-用文字比對而不是 chunk id，這樣不同切塊策略切出來的 chunk 也能用同一份評測集比較：
-evidence 被切成兩半時，只要大部分落在同一塊就算命中。
+Matching is by text rather than chunk id, so one test set works across chunking
+strategies: evidence split across two chunks still counts if most of it is in one.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 
 _STRIP = re.compile(r"[\s#*|`>_\-–—:：,，.。、;；!！?？()（）\[\]「」『』\"'“”‘’]+")
 
-# evidence 至少有這個比例連續出現在 chunk 裡才算命中
+# share of the evidence that must appear contiguously in a chunk
 MIN_COVERAGE = 0.6
 
 
@@ -20,7 +20,7 @@ def normalize(text: str) -> str:
 
 
 def coverage(evidence: str, text: str) -> float:
-    """evidence 在 text 中最長連續相同片段佔 evidence 的比例（0~1）。"""
+    """Longest common contiguous run of `evidence` in `text`, as a share of the evidence (0-1)."""
     ev, tx = normalize(evidence), normalize(text)
     if not ev or not tx:
         return 0.0
@@ -31,7 +31,7 @@ def coverage(evidence: str, text: str) -> float:
 
 
 def evidence_in_text(evidence: str, text: str, threshold: float = 0.85) -> bool:
-    """出題時驗證 evidence 真的是從原文複製的（容許少量標點或空白差異）。"""
+    """Check generated evidence was copied from the source (tolerates punctuation/space differences)."""
     return coverage(evidence, text) >= threshold
 
 

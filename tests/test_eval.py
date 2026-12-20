@@ -176,7 +176,9 @@ def test_generate_and_evaluate_end_to_end(client, services, settings, tmp_path):
     assert s["citation_rate"] == 1.0
     assert "ragas" not in s
     assert run["summary"]["hit@5"] is not None
-    assert "混合檢索＋Rerank" in run["markdown"] and "Chunking 策略比較" in run["markdown"]
+    assert "Hybrid + rerank" in run["markdown"] and "Chunking strategies" in run["markdown"]
+    zh = client.get(f"/eval/runs/{run['id']}", params={"lang": "zh-TW"}).json()["markdown"]
+    assert "混合檢索＋Rerank" in zh and "Chunking 策略比較" in zh
 
     assert client.get("/eval/runs").json()[0]["id"] == run["id"]
     assert client.delete(f"/eval/runs/{run['id']}").status_code == 204

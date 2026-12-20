@@ -44,7 +44,7 @@ FAKE_OCR_MARKDOWN = """# 掃描公告
 | 平日加班 | 1.34 倍 |
 | 假日加班 | 1.67 倍 |
 
-[圖表說明] 長條圖顯示 2025 年各月加班時數，12 月最高。
+[Figure] 長條圖顯示 2025 年各月加班時數，12 月最高。
 """
 
 
@@ -95,19 +95,39 @@ class FakeOllama:
             yield text[i : i + 4]
 
     def chat_json(self, messages: list[dict], schema=None, model: str | None = None) -> dict:
-        """評測出題用：從片段取第一個完整句子當 evidence，並據此出題。"""
+        """Test-set generation: use the first full sentence of the excerpt as evidence."""
         import re
 
         content = messages[-1]["content"]
-        if "一定回答不了" in content:
+        if "certainly cannot answer" in content:
             return {"questions": ["公司的股票代號是多少？", "員工餐廳明天的菜單是什麼？"]}
-        m = re.search(r'文件片段：\n"""\n(.*?)\n"""', content, re.S)
+        m = re.search(r'Excerpt:\n"""\n(.*?)\n"""', content, re.S)
         text = m.group(1) if m else ""
         sents = [x.strip() for x in re.split(r"(?<=[。！？])|\n", text) if len(x.strip()) >= 12]
         if not sents:
             return {"question": "", "answer": "", "evidence": ""}
         ev = sents[0].lstrip("#").strip()
         return {"question": f"請問{ev[:14]}的相關規定為何？", "answer": ev, "evidence": ev}
+
+    def list_models(self) -> list[dict]:
+        return [
+            {
+                "name": "gemma4:e4b",
+                "size": 9_600_000_000,
+                "family": "gemma4",
+                "parameter_size": "8B",
+                "quantization": "Q4_K_M",
+                "capabilities": ["completion", "vision"],
+            },
+            {
+                "name": "bge-m3:latest",
+                "size": 1_200_000_000,
+                "family": "bert",
+                "parameter_size": "567M",
+                "quantization": "F16",
+                "capabilities": ["embedding"],
+            },
+        ]
 
     def ping(self) -> list[str]:
         return ["gemma4:e4b", "bge-m3:latest"]

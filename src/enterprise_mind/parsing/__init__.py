@@ -1,4 +1,4 @@
-"""文件解析入口：依副檔名分派到對應的解析器。"""
+"""Parsing entry point: dispatch to a parser by file extension."""
 
 from __future__ import annotations
 
@@ -44,5 +44,5 @@ def parse_file(
     ext = (suffix or path.suffix).lower()
     parser = _PARSERS.get(ext)
     if parser is None:
-        raise UnsupportedFileType(f"不支援的檔案格式：{ext}")
+        raise UnsupportedFileType(f"Unsupported file type: {ext}")
     return parser(path, settings, ocr_engine, on_stage)

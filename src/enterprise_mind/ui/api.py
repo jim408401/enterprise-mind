@@ -1,4 +1,4 @@
-"""前端呼叫後端 FastAPI 的薄客戶端。"""
+"""Thin client for the FastAPI backend."""
 
 from __future__ import annotations
 
@@ -10,31 +10,42 @@ from typing import Any
 import httpx
 import streamlit as st
 
+from .i18n import progress_text, t
+
 API_URL = os.environ.get("EM_API_URL", "http://127.0.0.1:8000")
 
 STATUS_LABEL = {
-    "queued": "⏳ 排隊中",
-    "parsing": "📄 解析中",
-    "ocr": "🔍 OCR 中",
-    "describing": "🖼️ 描述圖表中",
-    "embedding": "🧮 向量化中",
-    "ready": "✅ 完成",
-    "failed": "❌ 失敗",
+    "queued": ("⏳", "Queued"),
+    "parsing": ("📄", "Parsing"),
+    "ocr": ("🔍", "OCR"),
+    "describing": ("🖼️", "Describing figures"),
+    "embedding": ("🧮", "Embedding"),
+    "ready": ("✅", "Ready"),
+    "failed": ("❌", "Failed"),
 }
 ACTION_LABEL = {
-    "created": "✅ 已加入",
-    "updated": "🔄 已更新為新版本",
-    "duplicate": "⏭️ 重複，已略過",
-    "requeued": "🔁 重新處理",
-    "rejected": "⛔ 拒絕",
+    "created": ("✅", "Added"),
+    "updated": ("🔄", "Updated to new version"),
+    "duplicate": ("⏭️", "Duplicate, skipped"),
+    "requeued": ("🔁", "Re-processing"),
+    "rejected": ("⛔", "Rejected"),
 }
 PROCESSING = {"queued", "parsing", "ocr", "describing", "embedding"}
 
 
+def _label(table: dict, key: str) -> str:
+    icon, text = table.get(key, ("", key))
+    return f"{icon} {t(text)}".strip()
+
+
+def action_text(action: str) -> str:
+    return _label(ACTION_LABEL, action)
+
+
 def status_text(doc: dict) -> str:
-    """狀態＋細節進度，例如「🔍 OCR 中（第 3/12 頁）」。"""
-    label = STATUS_LABEL.get(doc["status"], doc["status"])
-    return f"{label}（{doc['progress']}）" if doc.get("progress") else label
+    """Status plus detail, e.g. "🔍 OCR (page 3/12)"."""
+    label = _label(STATUS_LABEL, doc["status"])
+    return f"{label} ({progress_text(doc['progress'])})" if doc.get("progress") else label
 
 
 class ApiError(RuntimeError):
@@ -43,7 +54,7 @@ class ApiError(RuntimeError):
 
 @st.cache_resource
 def _client() -> httpx.Client:
-    # trust_env=False：本機 API 不走系統代理
+    # trust_env=False: never route the local API through a system proxy
     return httpx.Client(base_url=API_URL, timeout=httpx.Timeout(30, read=600), trust_env=False)
 
 
@@ -53,7 +64,7 @@ def _check(resp: httpx.Response) -> Any:
             detail = resp.json().get("detail", resp.text)
         except ValueError:
             detail = resp.text
-        raise ApiError(f"{resp.status_code}：{detail}")
+        raise ApiError(f"{resp.status_code}: {detail}")
     return None if resp.status_code == 204 else resp.json()
 
 
@@ -63,28 +74,28 @@ def get(path: str, **params) -> Any:
             _client().get(path, params={k: v for k, v in params.items() if v is not None})
         )
     except httpx.HTTPError as exc:
-        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+        raise ApiError(f"Cannot reach the backend at {API_URL}: {exc}") from exc
 
 
 def post(path: str, json_body: Any = None, **kwargs) -> Any:
     try:
         return _check(_client().post(path, json=json_body, **kwargs))
     except httpx.HTTPError as exc:
-        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+        raise ApiError(f"Cannot reach the backend at {API_URL}: {exc}") from exc
 
 
 def delete(path: str) -> Any:
     try:
         return _check(_client().delete(path))
     except httpx.HTTPError as exc:
-        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+        raise ApiError(f"Cannot reach the backend at {API_URL}: {exc}") from exc
 
 
 def put(path: str, json_body: Any = None) -> Any:
     try:
         return _check(_client().put(path, json=json_body))
     except httpx.HTTPError as exc:
-        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+        raise ApiError(f"Cannot reach the backend at {API_URL}: {exc}") from exc
 
 
 def health() -> dict | None:
@@ -117,4 +128,12 @@ def chat_stream(body: dict) -> Iterator[dict]:
                 if line.strip():
                     yield json.loads(line)
     except httpx.HTTPError as exc:
-        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+        raise ApiError(f"Cannot reach the backend at {API_URL}: {exc}") from exc
+
+
+def settings() -> dict | None:
+    """Current runtime settings, or None when the backend is offline."""
+    try:
+        return _check(_client().get("/settings", timeout=5))
+    except (httpx.HTTPError, ApiError):
+        return None

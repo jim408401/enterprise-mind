@@ -1,11 +1,11 @@
-"""評測集：資料格式、讀寫，以及從知識庫自動出題。
+"""Test sets: format, storage, and automatic question generation from a knowledge base.
 
-每一題是一筆 JSON（存成 JSONL）：
-- question：問題
-- reference：標準答案（RAGAS 的 context recall／precision 會用到）
-- evidence：原文中能回答問題的一段話；用來判斷檢索結果是否命中，
-  跟切塊方式無關，所以能拿來比較不同的 Chunking 策略
-- answerable：false 表示知識庫裡沒有答案，系統應該回答「找不到」
+Each item is one JSON line (JSONL):
+- question: the question
+- reference: the reference answer (used by RAGAS context recall / precision)
+- evidence: a passage from the source that answers the question; used to decide whether
+  retrieval hit, independently of chunking, so strategies can be compared
+- answerable: false means the knowledge base has no answer and the system should say so
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ _NAME_RE = re.compile(r"^[\w\-\u4e00-\u9fff]{1,60}$")
 
 @dataclass
 class TestItem:
-    __test__ = False  # 名稱以 Test 開頭，避免被 pytest 當成測試類別
+    __test__ = False  # keep pytest from collecting this class
 
     question: str
     reference: str = ""
@@ -65,7 +65,7 @@ class TestItem:
         return asdict(self)
 
 
-# ---------------- 讀寫 ----------------
+# ---------------- Storage ----------------
 
 
 def valid_name(name: str) -> bool:
@@ -74,7 +74,7 @@ def valid_name(name: str) -> bool:
 
 def testset_path(eval_dir: Path, name: str) -> Path:
     if not valid_name(name):
-        raise ValueError("評測集名稱只能包含中英文、數字、底線與連字號")
+        raise ValueError("Test set names may only contain letters, digits, underscores and hyphens")
     return eval_dir / "testsets" / f"{name}.jsonl"
 
 
@@ -93,7 +93,7 @@ def save_testset(eval_dir: Path, name: str, items: Sequence[TestItem]) -> Path:
 def load_testset(eval_dir: Path, name: str) -> list[TestItem]:
     path = testset_path(eval_dir, name)
     if not path.exists():
-        raise FileNotFoundError(f"找不到評測集「{name}」")
+        raise FileNotFoundError(f"Test set not found: {name}")
     items = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -120,25 +120,25 @@ def list_testsets(eval_dir: Path) -> list[dict]:
     return out
 
 
-# ---------------- 自動出題 ----------------
+# ---------------- Generation ----------------
 
-QUESTION_PROMPT = """你是企業知識庫的評測出題員。請根據下方「文件片段」出一道題目，用來測試問答系統能不能找到並正確回答。
+QUESTION_PROMPT = """You write evaluation questions for a company knowledge base. From the document excerpt below, write one question that tests whether a Q&A system can find and answer it correctly.
 
-要求：
-1. 問題要像同仁實際會問的問題，必須能只靠這段內容回答，而且答案要具體（例如規定、數字、流程、名稱、條件）。
-2. 問題要能獨立看懂：不要出現「本段」、「上文」、「這份文件」、「根據以上」之類的字眼；需要的話直接點出主題。
-3. answer：用一到三句話寫出標準答案。
-4. evidence：從片段中「逐字複製」最能支持答案的一句或一段話（20～150 字），不可改寫。
-5. 如果片段只有目錄、頁首頁尾、參考文獻或沒有實質內容，question 填空字串。
-6. 使用繁體中文。
+Rules:
+1. Ask something a colleague would really ask. It must be answerable from this excerpt alone, with a specific answer (a rule, number, procedure, name or condition).
+2. The question must stand on its own: never write "this passage", "the text above", "this document" or similar; name the topic instead.
+3. answer: the reference answer in one to three sentences.
+4. evidence: copy, word for word, the sentence or passage from the excerpt that best supports the answer (20-150 characters). Do not paraphrase.
+5. If the excerpt is only a table of contents, header/footer, references or has no real content, set question to an empty string.
+6. Write the question and answer in the same language as the excerpt.
 
-文件：{filename}
-文件片段：
+File: {filename}
+Excerpt:
 \"\"\"
 {text}
 \"\"\"
 
-請只輸出 JSON：{{"question": "...", "answer": "...", "evidence": "..."}}"""
+Output JSON only: {{"question": "...", "answer": "...", "evidence": "..."}}"""
 
 QUESTION_SCHEMA = {
     "type": "object",
@@ -150,14 +150,14 @@ QUESTION_SCHEMA = {
     "required": ["question", "answer", "evidence"],
 }
 
-NEGATIVE_PROMPT = """以下是某家公司知識庫裡的文件名稱：
+NEGATIVE_PROMPT = """These are the file names in a company knowledge base:
 {filenames}
 
-請出 {n} 個「這些文件一定回答不了」的問題，用來測試問答系統在知識庫沒有答案時，會不會老實說找不到。
-- 問題要像同仁可能會問的問題（例如其他部門的規定、外部時事、沒有提到的數字），但主題要跟上面這些文件無關
-- 使用繁體中文
+Write {n} questions that these documents certainly cannot answer, to test whether a Q&A system honestly says it cannot find an answer.
+- Make them sound like real questions a colleague might ask (other departments' rules, outside news, numbers never mentioned), but unrelated to the topics above.
+- Write them in the same language as the file names.
 
-請只輸出 JSON：{{"questions": ["...", "..."]}}"""
+Output JSON only: {{"questions": ["...", "..."]}}"""
 
 NEGATIVE_SCHEMA = {
     "type": "object",
@@ -165,11 +165,14 @@ NEGATIVE_SCHEMA = {
     "required": ["questions"],
 }
 
-_BAD_QUESTION = re.compile(r"本段|上文|以上|這份文件|此文件|本文件|該段|片段")
+_BAD_QUESTION = re.compile(
+    r"本段|上文|以上|這份文件|此文件|本文件|該段|片段|this (passage|excerpt|document|text)|the (passage|excerpt|text) above",
+    re.IGNORECASE,
+)
 
 
 def _sample_chunks(services: Services, kb_ids: Sequence[str], n: int, seed: int) -> list[dict]:
-    """從知識庫均勻抽 chunk：每份文件輪流抽，避免題目都集中在大文件。"""
+    """Sample chunks evenly, round-robin across documents, so large files do not dominate."""
     from qdrant_client import models
 
     vs = services.vectors
@@ -186,7 +189,7 @@ def _sample_chunks(services: Services, kb_ids: Sequence[str], n: int, seed: int)
         for p in points:
             pl = p.payload or {}
             text = pl.get("text", "")
-            # 太短或幾乎沒有中英文字（純表格符號、頁碼）的片段不適合出題
+            # skip excerpts that are too short or mostly symbols / page numbers
             if len(text) < 60 or len(re.findall(r"[\w\u4e00-\u9fff]", text)) < 30:
                 continue
             by_doc.setdefault(pl.get("document_id", ""), []).append(pl)
@@ -213,25 +216,27 @@ def generate_items(
     seed: int = 42,
     on_progress: Progress | None = None,
 ) -> list[TestItem]:
-    """用 LLM 從知識庫的 chunk 出題；每題附原文 evidence，並驗證 evidence 真的出自原文。"""
+    """Generate questions with the LLM; each carries evidence verified against the source text."""
     progress = on_progress or (lambda _m: None)
-    # 多抽一些，出題失敗（目錄頁、evidence 對不上）時用備用的補
+    # oversample: some excerpts fail (TOC pages, evidence mismatch)
     pool = _sample_chunks(services, kb_ids, int(n * 1.6) + 2, seed)
     if not pool:
-        raise ValueError("知識庫裡沒有可出題的內容，請先上傳並處理完文件")
+        raise ValueError(
+            "No usable content in the knowledge base; upload and process documents first"
+        )
 
     items: list[TestItem] = []
     seen: set[str] = set()
     for i, chunk in enumerate(pool):
         if len(items) >= n:
             break
-        progress(f"出題中（{len(items)}/{n}，已讀 {i + 1} 段）")
+        progress(f"Generating questions ({len(items)}/{n}, read {i + 1} passages)")
         text = chunk.get("text", "")[:2400]
         prompt = QUESTION_PROMPT.format(filename=chunk.get("filename", ""), text=text)
         try:
             out = services.ollama.chat_json([{"role": "user", "content": prompt}], QUESTION_SCHEMA)
-        except Exception as exc:  # noqa: BLE001 - 單題失敗就換下一段
-            log.warning("出題失敗：%s", exc)
+        except Exception as exc:  # noqa: BLE001 - try the next excerpt
+            log.warning("Question generation failed: %s", exc)
             continue
         q = str(out.get("question", "")).strip()
         ans = str(out.get("answer", "")).strip()
@@ -239,7 +244,7 @@ def generate_items(
         if not q or not ans or len(q) < 6 or _BAD_QUESTION.search(q) or q in seen:
             continue
         if not ev or not evidence_in_text(ev, text):
-            log.info("evidence 對不上原文，略過：%s", q)
+            log.info("Evidence not found in source, skipped: %s", q)
             continue
         seen.add(q)
         items.append(
@@ -256,7 +261,7 @@ def generate_items(
         )
 
     if n_negative > 0:
-        progress("產生知識庫中沒有答案的題目")
+        progress("Generating unanswerable questions")
         names = sorted({c.get("filename", "") for c in pool if c.get("filename")})
         prompt = NEGATIVE_PROMPT.format(filenames="\n".join(f"- {x}" for x in names), n=n_negative)
         try:
@@ -266,5 +271,5 @@ def generate_items(
                     seen.add(q)
                     items.append(TestItem(question=q, answerable=False, source="negative"))
         except Exception as exc:  # noqa: BLE001
-            log.warning("產生無解題目失敗：%s", exc)
+            log.warning("Generating unanswerable questions failed: %s", exc)
     return items

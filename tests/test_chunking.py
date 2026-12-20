@@ -77,4 +77,4 @@ def test_sheets_never_share_chunk():
 def test_embedding_text_includes_context():
     [chunk] = chunk_blocks([H("請假", 1), T("內容", ["請假"])])
     emb = chunk.embedding_text("人事規章.docx")
-    assert emb.startswith("文件：人事規章.docx\n章節：請假")
+    assert emb.startswith("File: 人事規章.docx\nSection: 請假")

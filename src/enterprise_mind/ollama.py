@@ -1,4 +1,4 @@
-"""精簡的 Ollama HTTP 客戶端：VLM 對話（含圖片）與 embedding。"""
+"""Small Ollama HTTP client: chat (with images), embeddings and model management."""
 
 from __future__ import annotations
 
@@ -42,9 +42,11 @@ class OllamaClient:
         try:
             resp = self._client.post(path, json=payload)
         except httpx.HTTPError as exc:
-            raise OllamaError(f"無法連線 Ollama（{self.settings.ollama_base_url}）：{exc}") from exc
+            raise OllamaError(
+                f"Cannot reach Ollama at {self.settings.ollama_base_url}: {exc}"
+            ) from exc
         if resp.status_code != 200:
-            raise OllamaError(f"Ollama {path} 回傳 {resp.status_code}：{resp.text[:300]}")
+            raise OllamaError(f"Ollama {path} returned {resp.status_code}: {resp.text[:300]}")
         return resp.json()
 
     def chat_with_image(self, prompt: str, image: Image.Image, model: str | None = None) -> str:
@@ -84,7 +86,7 @@ class OllamaClient:
     def chat_json(
         self, messages: list[dict], schema: dict | None = None, model: str | None = None
     ) -> dict:
-        """要求模型輸出 JSON（可附 JSON Schema 做結構化輸出），回傳解析後的 dict。"""
+        """Ask for JSON output (optionally constrained by a JSON Schema) and parse it."""
         payload = self._chat_payload(messages, False, model)
         payload["format"] = schema or "json"
         data = self._post("/api/chat", payload)
@@ -92,20 +94,20 @@ class OllamaClient:
         try:
             out = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise OllamaError(f"模型沒有回傳合法 JSON：{text[:200]}") from exc
+            raise OllamaError(f"The model did not return valid JSON: {text[:200]}") from exc
         if not isinstance(out, dict):
-            raise OllamaError(f"模型回傳的 JSON 不是物件：{text[:200]}")
+            raise OllamaError(f"The model returned JSON that is not an object: {text[:200]}")
         return out
 
     def chat_stream(self, messages: list[dict], model: str | None = None) -> Iterator[str]:
-        """逐段產出模型回覆文字。"""
+        """Yield the reply text piece by piece."""
         payload = self._chat_payload(messages, True, model)
         try:
             with self._client.stream("POST", "/api/chat", json=payload) as resp:
                 if resp.status_code != 200:
                     resp.read()
                     raise OllamaError(
-                        f"Ollama /api/chat 回傳 {resp.status_code}：{resp.text[:300]}"
+                        f"Ollama /api/chat returned {resp.status_code}: {resp.text[:300]}"
                     )
                 for line in resp.iter_lines():
                     if not line.strip():
@@ -119,7 +121,9 @@ class OllamaClient:
                     if data.get("done"):
                         break
         except httpx.HTTPError as exc:
-            raise OllamaError(f"無法連線 Ollama（{self.settings.ollama_base_url}）：{exc}") from exc
+            raise OllamaError(
+                f"Cannot reach Ollama at {self.settings.ollama_base_url}: {exc}"
+            ) from exc
 
     def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         if not texts:
@@ -133,15 +137,122 @@ class OllamaClient:
             )
             vectors = data.get("embeddings")
             if not vectors or len(vectors) != len(texts[i : i + bs]):
-                raise OllamaError("Ollama /api/embed 回傳的向量數量不符")
+                raise OllamaError("Ollama /api/embed returned the wrong number of vectors")
             out.extend(vectors)
         return out
 
     def ping(self) -> list[str]:
-        """回傳本機已下載的模型清單；連不到時丟出 OllamaError。"""
+        """Names of installed models; raises OllamaError when Ollama is unreachable."""
         try:
             resp = self._client.get("/api/tags", timeout=5)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise OllamaError(str(exc)) from exc
         return [m.get("name", "") for m in resp.json().get("models", [])]
+
+    def show(self, name: str) -> dict:
+        try:
+            resp = self._client.post("/api/show", json={"model": name}, timeout=10)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise OllamaError(str(exc)) from exc
+        return resp.json()
+
+    def list_models(self) -> list[dict]:
+        """Installed models with what they can do: chat, vision, embedding."""
+        try:
+            resp = self._client.get("/api/tags", timeout=5)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise OllamaError(str(exc)) from exc
+        out = []
+        for m in resp.json().get("models", []):
+            name = m.get("name", "")
+            details = m.get("details") or {}
+            caps = _capabilities_cache.get(m.get("digest", name))
+            if caps is None:
+                try:
+                    caps = list(self.show(name).get("capabilities") or [])
+                except OllamaError:
+                    caps = []
+                if not caps:
+                    caps = guess_capabilities(name, details.get("family", ""))
+                _capabilities_cache[m.get("digest", name)] = caps
+            out.append(
+                {
+                    "name": name,
+                    "size": m.get("size", 0),
+                    "family": details.get("family", ""),
+                    "parameter_size": details.get("parameter_size", ""),
+                    "quantization": details.get("quantization_level", ""),
+                    "capabilities": caps,
+                }
+            )
+        return sorted(out, key=lambda x: x["name"])
+
+    def pull(self, name: str) -> Iterator[dict]:
+        """Download a model; yields Ollama's progress events."""
+        try:
+            with self._client.stream(
+                "POST", "/api/pull", json={"model": name, "stream": True}, timeout=None
+            ) as resp:
+                if resp.status_code != 200:
+                    resp.read()
+                    raise OllamaError(f"Ollama /api/pull returned {resp.status_code}: {resp.text}")
+                for line in resp.iter_lines():
+                    if line.strip():
+                        data = json.loads(line)
+                        if data.get("error"):
+                            raise OllamaError(str(data["error"]))
+                        yield data
+        except httpx.HTTPError as exc:
+            raise OllamaError(
+                f"Cannot reach Ollama at {self.settings.ollama_base_url}: {exc}"
+            ) from exc
+
+
+_capabilities_cache: dict[str, list[str]] = {}
+
+_EMBED_HINTS = (
+    "embed",
+    "bge",
+    "multilingual-e5",
+    "gte-",
+    "minilm",
+    "nomic",
+    "mxbai",
+    "arctic",
+    "granite-embedding",
+)
+_VISION_HINTS = (
+    "llava",
+    "vision",
+    "-vl",
+    "vl:",
+    "gemma3",
+    "gemma4",
+    "minicpm-v",
+    "moondream",
+    "qwen2.5vl",
+    "qwen3-vl",
+    "llama4",
+    "mistral-small3",
+)
+
+
+def guess_capabilities(name: str, family: str = "") -> list[str]:
+    """Fallback for old Ollama versions that do not report capabilities."""
+    n = f"{name} {family}".lower()
+    if any(h in n for h in _EMBED_HINTS) or "bert" in family.lower():
+        return ["embedding"]
+    caps = ["completion"]
+    if any(h in n for h in _VISION_HINTS):
+        caps.append("vision")
+    return caps
+
+
+def model_installed(name: str, installed: list[str]) -> bool:
+    """`bge-m3` matches `bge-m3:latest`; `gemma4:e4b` must match exactly."""
+    if not name:
+        return False
+    return any(h == name or h == f"{name}:latest" or h.split(":")[0] == name for h in installed)

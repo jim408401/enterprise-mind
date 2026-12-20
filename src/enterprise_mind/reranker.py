@@ -1,4 +1,4 @@
-"""Rerank：bge-reranker-v2-m3（sentence-transformers CrossEncoder，Apple Silicon 用 MPS 加速）。"""
+"""Reranking with a cross-encoder (sentence-transformers). Uses CUDA, Apple MPS or CPU."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ log = logging.getLogger(__name__)
 
 class Reranker(Protocol):
     def score(self, query: str, passages: Sequence[str]) -> list[float] | None:
-        """回傳每段文字的相關分數（0~1）；無法評分時回傳 None，呼叫端改用原本排序。"""
+        """Relevance score (0-1) per passage, or None when scoring is unavailable
+        (callers then keep the original order)."""
         ...
 
 
@@ -29,17 +30,17 @@ def _pick_device(pref: str) -> str:
     try:
         import torch
 
-        if torch.backends.mps.is_available():
-            return "mps"
         if torch.cuda.is_available():
             return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
     except Exception:  # noqa: BLE001
         pass
     return "cpu"
 
 
 class CrossEncoderReranker:
-    """第一次使用時才載入模型（約 2.2GB，fp16 後約 1.1GB）。"""
+    """Loads the model lazily on first use (about 2.2 GB, 1.1 GB in fp16)."""
 
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -64,11 +65,12 @@ class CrossEncoderReranker:
                     max_length=self.settings.reranker_max_length,
                     model_kwargs=model_kwargs,
                 )
-                log.info("Reranker %s 已載入（%s）", self.settings.reranker_model, device)
-            except Exception as exc:  # noqa: BLE001 - 模型不存在或離線未下載
+                log.info("Reranker %s loaded (%s)", self.settings.reranker_model, device)
+            except Exception as exc:  # noqa: BLE001 - model missing or not downloaded
                 self._failed = True
                 log.error(
-                    "無法載入 Reranker %s，將略過 Rerank：%s（請先執行 enterprise-mind download-models）",
+                    "Could not load reranker %s; reranking is skipped: %s "
+                    "(run `enterprise-mind download-models` first)",
                     self.settings.reranker_model,
                     exc,
                 )
@@ -80,7 +82,7 @@ class CrossEncoderReranker:
         model = self._load()
         if model is None:
             return None
-        with self._lock:  # MPS 推論不保證執行緒安全
+        with self._lock:  # inference is not guaranteed to be thread-safe
             scores = model.predict([(query, p) for p in passages], batch_size=16)
         return [float(s) for s in scores]
 

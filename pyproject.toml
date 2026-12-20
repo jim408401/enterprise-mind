@@ -1,7 +1,7 @@
 [project]
 name = "enterprise-mind"
 version = "0.1.0"
-description = "完全離線、跑在 Mac 上的企業內部知識問答平台（Advanced RAG）"
+description = "Offline, self-hosted RAG knowledge base: upload documents, ask questions, get cited answers"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -23,6 +23,8 @@ dependencies = [
     "sentence-transformers>=3.0",
     "streamlit>=1.40",
     "opencc-python-reimplemented>=0.1.7",
+    "rapidocr>=3.4",
+    "onnxruntime>=1.18",
 ]
 
 [project.scripts]

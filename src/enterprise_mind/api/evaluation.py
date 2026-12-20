@@ -1,4 +1,4 @@
-"""評測 API：評測集（出題、編輯、從回饋加入）與評測工作。"""
+"""Evaluation API: test sets (generate, edit, import from feedback) and evaluation runs."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from ..config import Settings, get_settings
 from ..db import Conversation, EvalRun, KnowledgeBase, Message, session_scope
-from ..evaluation.report import load_report
+from ..evaluation.report import load_report, to_markdown
 from ..evaluation.testset import (
     TestItem,
     list_testsets,
@@ -20,7 +20,7 @@ from ..evaluation.testset import (
     valid_name,
 )
 
-router = APIRouter(prefix="/eval", tags=["評測"])
+router = APIRouter(prefix="/eval", tags=["evaluation"])
 Cfg = Annotated[Settings, Depends(get_settings)]
 
 
@@ -34,7 +34,9 @@ class RunCreate(BaseModel):
 
 def _name_or_400(name: str) -> str:
     if not valid_name(name):
-        raise HTTPException(400, "評測集名稱只能包含中英文、數字、底線與連字號")
+        raise HTTPException(
+            400, "Test set names may only contain letters, digits, underscores and hyphens"
+        )
     return name
 
 
@@ -55,7 +57,7 @@ def _run_out(r: EvalRun) -> dict:
     }
 
 
-# ---------------- 評測集 ----------------
+# ---------------- Test sets ----------------
 
 
 @router.get("/testsets")
@@ -85,8 +87,10 @@ def delete_testset(name: str, cfg: Cfg) -> None:
 
 @router.post("/testsets/{name}/from-feedback")
 def add_from_feedback(name: str, cfg: Cfg) -> dict:
-    """把聊天裡按過讚／倒讚的問題加進評測集：
-    按讚的回答當作標準答案；倒讚的只加入問題，標準答案留給人補。"""
+    """Add rated chat questions to a test set.
+
+    Thumbs-up answers become the reference answer; thumbs-down ones add only the
+    question and leave the reference for a person to fill in."""
     _name_or_400(name)
     path = testset_path(cfg.eval_dir, name)
     items = load_testset(cfg.eval_dir, name) if path.exists() else []
@@ -119,7 +123,7 @@ def add_from_feedback(name: str, cfg: Cfg) -> dict:
     return {"name": name, "added": added, "items": len(items)}
 
 
-# ---------------- 評測工作 ----------------
+# ---------------- Runs ----------------
 
 
 @router.post("/runs", status_code=202)
@@ -128,19 +132,22 @@ def create_run(req: RunCreate, cfg: Cfg) -> dict:
 
     _name_or_400(req.testset)
     if req.kind == "evaluate" and not testset_path(cfg.eval_dir, req.testset).exists():
-        raise HTTPException(404, f"找不到評測集「{req.testset}」")
+        raise HTTPException(404, f"Test set not found: {req.testset}")
     if req.kind == "generate" and not req.kb_ids:
-        raise HTTPException(400, "出題需要指定知識庫")
+        raise HTTPException(400, "Generating questions requires at least one knowledge base")
     with session_scope(cfg.db_path) as db:
         if req.kb_ids:
             found = set(
                 db.scalars(select(KnowledgeBase.id).where(KnowledgeBase.id.in_(req.kb_ids)))
             )
             if missing := set(req.kb_ids) - found:
-                raise HTTPException(404, f"找不到知識庫：{', '.join(sorted(missing))}")
+                raise HTTPException(404, f"Knowledge base not found: {', '.join(sorted(missing))}")
         busy = db.scalars(select(EvalRun).where(EvalRun.status.in_(("queued", "running")))).first()
         if busy is not None:
-            raise HTTPException(status.HTTP_409_CONFLICT, "已有評測工作在執行中，請等它完成")
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "Another evaluation run is in progress; wait for it to finish",
+            )
         run = EvalRun(
             kind=req.kind,
             testset=req.testset,
@@ -164,15 +171,15 @@ def list_runs(cfg: Cfg, limit: int = 50) -> list[dict]:
 
 
 @router.get("/runs/{run_id}")
-def get_run(run_id: str, cfg: Cfg) -> dict:
+def get_run(run_id: str, cfg: Cfg, lang: str = "en") -> dict:
     with session_scope(cfg.db_path) as db:
         run = db.get(EvalRun, run_id)
         if run is None:
-            raise HTTPException(404, "找不到評測紀錄")
+            raise HTTPException(404, "Evaluation run not found")
         out = _run_out(run)
-    out["report"] = load_report(cfg.eval_dir, run_id)
-    md = cfg.eval_dir / "reports" / f"{run_id}.md"
-    out["markdown"] = md.read_text(encoding="utf-8") if md.exists() else None
+    report = load_report(cfg.eval_dir, run_id)
+    out["report"] = report
+    out["markdown"] = to_markdown(report, lang) if report else None
     return out
 
 
@@ -181,9 +188,9 @@ def delete_run(run_id: str, cfg: Cfg) -> None:
     with session_scope(cfg.db_path) as db:
         run = db.get(EvalRun, run_id)
         if run is None:
-            raise HTTPException(404, "找不到評測紀錄")
+            raise HTTPException(404, "Evaluation run not found")
         if run.status == "running":
-            raise HTTPException(409, "評測執行中，無法刪除")
+            raise HTTPException(409, "The run is still in progress and cannot be deleted")
         db.delete(run)
     for ext in ("json", "md"):
         (cfg.eval_dir / "reports" / f"{run_id}.{ext}").unlink(missing_ok=True)

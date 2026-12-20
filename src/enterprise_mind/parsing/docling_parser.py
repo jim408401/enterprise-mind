@@ -1,4 +1,4 @@
-"""Docling 解析：把 DoclingDocument 轉成 Block 清單，保留標題層級、頁碼與表格結構。"""
+"""Docling parsing: turn a DoclingDocument into Blocks, keeping heading levels, pages and tables."""
 
 from __future__ import annotations
 
@@ -21,13 +21,13 @@ _converter_lock = threading.Lock()
 
 @lru_cache(maxsize=4)
 def _get_converter(artifacts_path: str | None, images_scale: float):
-    """建立並快取 DocumentConverter（模型載入很慢，每個行程只做一次）。"""
+    """Build and cache the DocumentConverter (model loading is slow; once per process)."""
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
     opts = PdfPipelineOptions()
-    # OCR 由我們自己處理（VLM / ocrmac），避免 Docling 下載 OCR 模型並重複辨識
+    # OCR is handled by our own engines; keep Docling from downloading OCR models
     opts.do_ocr = False
     opts.do_table_structure = True
     opts.generate_picture_images = True
@@ -42,10 +42,10 @@ def _get_converter(artifacts_path: str | None, images_scale: float):
 
 def convert_with_docling(path: Path, settings: Settings) -> Any:
     converter = _get_converter(
-        str(settings.docling_artifacts_path) if settings.docling_artifacts_path else None,
+        str(settings.docling_models_dir) if settings.docling_models_dir else None,
         settings.ocr_render_scale,
     )
-    with _converter_lock:  # Docling 的模型不保證執行緒安全
+    with _converter_lock:  # Docling models are not guaranteed to be thread-safe
         result = converter.convert(str(path))
     return result.document
 
@@ -57,9 +57,9 @@ def docling_to_blocks(
     skip_pages: set[int] | None = None,
     on_stage: StageCallback = noop_stage,
 ) -> list[Block]:
-    """走訪 DoclingDocument 的正文（不含頁首頁尾），轉成 Block。
+    """Walk the document body (no headers/footers) and convert it to Blocks.
 
-    skip_pages：這些頁面已改走 OCR，Docling 在該頁的結果略過。
+    skip_pages: pages handled by OCR instead; Docling's output for them is ignored.
     """
     from docling_core.types.doc import (
         DocItemLabel,
@@ -117,22 +117,22 @@ def docling_to_blocks(
             image: Image.Image | None = item.get_image(doc)
             if image is None or min(image.size) < settings.picture_min_side:
                 continue
-            on_stage("describing", f"{pictures_seen}/{pictures_total} 張")
+            on_stage("describing", f"{pictures_seen}/{pictures_total} pictures")
             try:
                 desc = ocr_engine.describe(image).strip()
             except OcrUnavailable as exc:
-                log.warning("圖片描述失敗（第 %s 頁）：%s", page, exc)
+                log.warning("Describing a picture failed (page %s): %s", page, exc)
                 desc = ""
             caption = item.caption_text(doc).strip()
             text = "\n".join(x for x in (caption, desc) if x)
             if text:
                 blocks.append(
-                    Block(BlockKind.FIGURE, f"[圖表說明] {text}", page=page, headings=headings())
+                    Block(BlockKind.FIGURE, f"[Figure] {text}", page=page, headings=headings())
                 )
 
         elif isinstance(item, TextItem):
             if item.label == DocItemLabel.CAPTION:
-                continue  # 已併入表格／圖片
+                continue  # already merged into a table / picture
             text = item.text.strip()
             if not text:
                 continue

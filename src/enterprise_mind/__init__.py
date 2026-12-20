@@ -1,3 +1,3 @@
-"""enterprise-mind：離線企業知識庫 RAG 平台。"""
+"""enterprise-mind: an offline, self-hosted RAG knowledge-base platform."""
 
 __version__ = "0.1.0"
