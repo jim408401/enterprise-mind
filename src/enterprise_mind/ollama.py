@@ -81,6 +81,22 @@ class OllamaClient:
         data = self._post("/api/chat", self._chat_payload(messages, False, model))
         return (data.get("message") or {}).get("content", "").strip()
 
+    def chat_json(
+        self, messages: list[dict], schema: dict | None = None, model: str | None = None
+    ) -> dict:
+        """要求模型輸出 JSON（可附 JSON Schema 做結構化輸出），回傳解析後的 dict。"""
+        payload = self._chat_payload(messages, False, model)
+        payload["format"] = schema or "json"
+        data = self._post("/api/chat", payload)
+        text = (data.get("message") or {}).get("content", "").strip()
+        try:
+            out = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise OllamaError(f"模型沒有回傳合法 JSON：{text[:200]}") from exc
+        if not isinstance(out, dict):
+            raise OllamaError(f"模型回傳的 JSON 不是物件：{text[:200]}")
+        return out
+
     def chat_stream(self, messages: list[dict], model: str | None = None) -> Iterator[str]:
         """逐段產出模型回覆文字。"""
         payload = self._chat_payload(messages, True, model)

@@ -1,6 +1,12 @@
-"""依文件結構切塊。
+"""切塊策略。
 
-原則：
+提供三種策略，可用 EM_CHUNK_STRATEGY 切換，評測時也會拿來互相比較：
+- structure（預設）：依文件結構切分，見下方說明
+- recursive：遞迴字元切分（段落 → 換行 → 句子 → 字元），類似 LangChain 的
+  RecursiveCharacterTextSplitter，不看章節邊界
+- fixed：固定長度＋重疊的滑動視窗，完全不看結構
+
+structure 策略的原則：
 - 遇到標題就開新塊，chunk 不跨章節，引用時章節資訊才準確
 - Excel 不跨工作表
 - 同一章節內的段落、條列、表格依序合併，直到接近 chunk_size
@@ -10,7 +16,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .parsing.base import Block, BlockKind
 
@@ -207,3 +215,143 @@ def _clone(block: Block, text: str, headings: list[str] | None = None) -> Block:
         sheet=block.sheet,
         ocr=block.ocr,
     )
+
+
+# ---------------------------------------------------------------------------
+# recursive / fixed：先把所有區塊攤平成一段文字，再依策略切出區間，
+# 最後用區間對回原始區塊，補上頁碼、章節等 metadata。
+# ---------------------------------------------------------------------------
+
+ChunkStrategy = Literal["structure", "recursive", "fixed"]
+STRATEGIES: tuple[str, ...] = ("structure", "recursive", "fixed")
+
+_RECURSIVE_SEPARATORS = ("\n\n", "\n", "。", "！", "？", "；", ". ", " ")
+
+
+@dataclass
+class _Span:
+    start: int
+    end: int
+    block: Block
+
+
+def _flatten(blocks: Sequence[Block]) -> tuple[str, list[_Span]]:
+    parts: list[str] = []
+    spans: list[_Span] = []
+    pos = 0
+    for b in blocks:
+        text = b.text.strip()
+        if not text:
+            continue
+        if b.kind == BlockKind.HEADING:
+            text = "#" * max(1, min(b.level + 1, 6)) + " " + text
+        if parts:
+            parts.append("\n\n")
+            pos += 2
+        spans.append(_Span(pos, pos + len(text), b))
+        parts.append(text)
+        pos += len(text)
+    return "".join(parts), spans
+
+
+def _chunk_from_range(text: str, spans: list[_Span], start: int, end: int) -> Chunk | None:
+    body = text[start:end].strip()
+    if not body:
+        return None
+    hit = [sp.block for sp in spans if sp.start < end and sp.end > start]
+    if not hit:
+        return None
+    pages = [b.page for b in hit if b.page is not None]
+    first = hit[0]
+    headings = (
+        [*first.headings, first.text] if first.kind == BlockKind.HEADING else list(first.headings)
+    )
+    return Chunk(
+        text=body,
+        page_start=min(pages) if pages else None,
+        page_end=max(pages) if pages else None,
+        headings=headings,
+        sheet=first.sheet,
+        kinds=sorted({b.kind.value for b in hit}),
+        ocr=any(b.ocr for b in hit),
+    )
+
+
+def _split_range(text: str, start: int, end: int, size: int, seps: Sequence[str]) -> list[tuple]:
+    """把 [start, end) 切成每段不超過 size 的連續區間；分隔符號留在前一段的結尾。"""
+    if end - start <= size:
+        return [(start, end)]
+    for i, sep in enumerate(seps):
+        if sep not in text[start:end]:
+            continue
+        pieces: list[tuple[int, int]] = []
+        cur = start
+        while True:
+            j = text.find(sep, cur, end)
+            if j < 0:
+                break
+            pieces.append((cur, j + len(sep)))
+            cur = j + len(sep)
+        if cur < end:
+            pieces.append((cur, end))
+        out: list[tuple[int, int]] = []
+        for a, b in pieces:
+            out.extend(_split_range(text, a, b, size, seps[i + 1 :]) if b - a > size else [(a, b)])
+        return out
+    return [(a, min(a + size, end)) for a in range(start, end, size)]
+
+
+def _merge_ranges(pieces: list[tuple[int, int]], size: int, overlap: int) -> list[tuple]:
+    """把小區間合併到接近 size；新的一塊從上一塊結尾往回帶入不超過 overlap 的區間。"""
+    chunks: list[tuple[int, int]] = []
+    cur: list[tuple[int, int]] = []
+    for p in pieces:
+        if cur and p[1] - cur[0][0] > size:
+            chunks.append((cur[0][0], cur[-1][1]))
+            while cur and (cur[-1][1] - cur[0][0] > overlap or p[1] - cur[0][0] > size):
+                cur.pop(0)
+        cur.append(p)
+    if cur:
+        chunks.append((cur[0][0], cur[-1][1]))
+    return chunks
+
+
+def chunk_recursive(blocks: Sequence[Block], chunk_size: int = 800, overlap: int = 120):
+    text, spans = _flatten(blocks)
+    if not text:
+        return []
+    pieces = _split_range(text, 0, len(text), chunk_size, _RECURSIVE_SEPARATORS)
+    ranges = _merge_ranges(pieces, chunk_size, overlap)
+    return _finalize([_chunk_from_range(text, spans, a, b) for a, b in ranges])
+
+
+def chunk_fixed(blocks: Sequence[Block], chunk_size: int = 800, overlap: int = 120):
+    text, spans = _flatten(blocks)
+    if not text:
+        return []
+    step = max(1, chunk_size - max(0, min(overlap, chunk_size - 1)))
+    ranges = []
+    for a in range(0, len(text), step):
+        ranges.append((a, min(a + chunk_size, len(text))))
+        if a + chunk_size >= len(text):
+            break
+    return _finalize([_chunk_from_range(text, spans, a, b) for a, b in ranges])
+
+
+def _finalize(chunks: list[Chunk | None]) -> list[Chunk]:
+    out = [c for c in chunks if c is not None]
+    for i, c in enumerate(out):
+        c.index = i
+    return out
+
+
+def make_chunks(
+    blocks: list[Block], strategy: str = "structure", chunk_size: int = 800, overlap: int = 120
+) -> list[Chunk]:
+    if strategy == "structure":
+        return chunk_blocks(blocks, chunk_size, overlap)
+    if strategy == "recursive":
+        return chunk_recursive(blocks, chunk_size, overlap)
+    if strategy == "fixed":
+        return chunk_fixed(blocks, chunk_size, overlap)
+    raise ValueError(f"未知的切塊策略：{strategy}（可用：{', '.join(STRATEGIES)}）")

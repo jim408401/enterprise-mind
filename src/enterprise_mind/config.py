@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     relevance_threshold: float = 0.02
     history_turns: int = 6  # 多輪對話帶入的歷史訊息數（user＋assistant 各算一則）
 
+    # --- 評測（RAGAS 評審模型；預設沿用問答的 LLM）---
+    eval_judge_model: str | None = None
+    # 評審模型的結構化輸出方式；Ollama 支援 json_schema，不穩時可改 json 或 md_json
+    eval_judge_mode: Literal["json_schema", "json", "md_json"] = "json_schema"
+
     # --- Qdrant ---
     # 預設連 Docker 服務；設成 ":memory:" 可在測試或臨時環境使用記憶體模式。
     qdrant_url: str = "http://localhost:6333"
@@ -63,6 +68,8 @@ class Settings(BaseSettings):
     docling_artifacts_path: Path | None = None
 
     # --- 切塊 ---
+    # structure：依章節／表格結構切分（預設）；recursive：遞迴字元切分；fixed：固定長度
+    chunk_strategy: Literal["structure", "recursive", "fixed"] = "structure"
     chunk_size: int = 800  # 字元數（中文約等於字數）
     chunk_overlap: int = 120
     table_rows_per_chunk: int = 30
@@ -88,6 +95,15 @@ class Settings(BaseSettings):
     @property
     def huey_db_path(self) -> Path:
         return self.data_dir / "huey.db"
+
+    @property
+    def parsed_dir(self) -> Path:
+        """解析結果快取：評測比較切塊策略時不必重新解析與 OCR。"""
+        return self.data_dir / "parsed"
+
+    @property
+    def eval_dir(self) -> Path:
+        return self.data_dir / "eval"
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
