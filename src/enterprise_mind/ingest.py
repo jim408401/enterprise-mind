@@ -91,3 +91,21 @@ def ingest_document(doc_id: str, services: Services) -> int:
             progress=None,
         )
         return 0
+
+
+def recover_interrupted(services: Services) -> list[str]:
+    """worker 被中斷（例如 Ctrl+C）時，處理到一半的文件會卡在處理中狀態。
+    worker 啟動時把它們改回 queued，回傳需要重新排入佇列的文件 id。"""
+    from sqlalchemy import select
+
+    busy = (
+        DocumentStatus.PARSING,
+        DocumentStatus.OCR,
+        DocumentStatus.DESCRIBING,
+        DocumentStatus.EMBEDDING,
+    )
+    with session_scope(services.settings.db_path) as s:
+        docs = list(s.scalars(select(Document).where(Document.status.in_(busy))))
+        for d in docs:
+            d.status, d.progress = DocumentStatus.QUEUED, None
+        return [d.id for d in docs]

@@ -186,3 +186,17 @@ def test_old_database_gets_new_columns(tmp_path):
     get_engine(db)
     cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(documents)")}
     assert "progress" in cols
+
+
+def test_recover_interrupted_documents(client, services, settings, tmp_path):
+    from enterprise_mind.db import DocumentStatus
+    from enterprise_mind.ingest import recover_interrupted
+
+    kb = _kb(client)
+    [res] = _upload(client, kb["id"], make_docx(tmp_path / "rules.docx"))
+    doc_id = res["document"]["id"]
+    with session_scope(settings.db_path) as s:
+        d = s.get(Document, doc_id)
+        d.status, d.progress = DocumentStatus.DESCRIBING, "3/12 張"
+    assert recover_interrupted(services) == [doc_id]
+    assert client.get(f"/documents/{doc_id}").json()["status"] == "queued"
