@@ -129,6 +129,8 @@ class Message(Base):
     cited: Mapped[list[int]] = mapped_column(JSON, default=list)
     found: Mapped[bool] = mapped_column(Boolean, default=True)
     standalone_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # assistant 訊息的產生狀態：generating（產生中）| done | error；NULL 視為 done
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True, default="done")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")

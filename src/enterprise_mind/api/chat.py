@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
+import threading
+import time
 from collections.abc import Iterator
 from typing import Annotated
 
@@ -64,7 +67,12 @@ def _prepare(req: ChatRequest, cfg: Settings) -> tuple[str, list[str], list[Chat
             db.add(conv)
             db.flush()
 
-        history = [ChatTurn(m.role, m.content) for m in conv.messages]
+        # 產生中或失敗的回答不放進歷史
+        history = [
+            ChatTurn(m.role, m.content)
+            for m in conv.messages
+            if m.role == "user" or (m.status or "done") == "done"
+        ]
         db.add(Message(conversation_id=conv.id, role="user", content=req.question))
         conv.updated_at = conv.updated_at  # 觸發 onupdate
         return conv.id, list(conv.kb_ids or []), history
@@ -112,35 +120,112 @@ def chat(req: ChatRequest, svc: Svc, cfg: Cfg) -> ChatResponse:
 def chat_stream(req: ChatRequest, svc: Svc, cfg: Cfg) -> StreamingResponse:
     """NDJSON 串流，每行一個事件：
     meta → query → sources → token（多次）→ done；發生錯誤時送 error。
+
+    回答在背景執行緒產生，並且邊產生邊寫進資料庫。前端斷線（例如切換頁面）
+    不會中斷產生；回到頁面後用 GET /conversations/{id} 就能看到進度與最終結果。
     """
     conv_id, kb_ids, history = _prepare(req, cfg)
+    msg_id = _create_placeholder(cfg, conv_id)
+    events: queue.Queue = queue.Queue()
+    threading.Thread(
+        target=_generate,
+        args=(svc, cfg, msg_id, req.question, history, kb_ids, events),
+        name=f"answer-{msg_id}",
+        daemon=True,
+    ).start()
 
     def gen() -> Iterator[str]:
-        def line(obj: dict) -> str:
-            return json.dumps(obj, ensure_ascii=False) + "\n"
-
-        yield line({"type": "meta", "conversation_id": conv_id})
-        try:
-            for ev in RagEngine(svc).stream(req.question, history, kb_ids or None):
-                if ev["type"] == "done":
-                    ans: Answer = ev["answer"]
-                    msg_id = _save_answer(cfg, conv_id, ans)
-                    yield line(
-                        {
-                            "type": "done",
-                            "message_id": msg_id,
-                            "answer": ans.answer,
-                            "found": ans.found,
-                            "cited": ans.cited,
-                        }
-                    )
-                else:
-                    yield line(ev)
-        except Exception as exc:  # noqa: BLE001 - 串流中途無法改 HTTP 狀態碼，改送 error 事件
-            log.exception("問答失敗")
-            yield line({"type": "error", "message": str(exc)})
+        yield _line({"type": "meta", "conversation_id": conv_id, "message_id": msg_id})
+        while True:
+            ev = events.get()
+            if ev is None:
+                return
+            yield _line(ev)
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+def _line(obj: dict) -> str:
+    return json.dumps(obj, ensure_ascii=False) + "\n"
+
+
+def _create_placeholder(cfg: Settings, conversation_id: str) -> str:
+    with session_scope(cfg.db_path) as db:
+        msg = Message(
+            conversation_id=conversation_id, role="assistant", content="", status="generating"
+        )
+        db.add(msg)
+        db.flush()
+        return msg.id
+
+
+def _update_message(cfg: Settings, msg_id: str, **fields) -> None:
+    with session_scope(cfg.db_path) as db:
+        msg = db.get(Message, msg_id)
+        if msg is None:  # 對話已被刪除
+            return
+        for k, v in fields.items():
+            setattr(msg, k, v)
+        conv = db.get(Conversation, msg.conversation_id)
+        if conv is not None:
+            conv.title = conv.title  # 觸發 updated_at
+
+
+_FLUSH_EVERY = 0.5  # 秒；產生中的內容寫回資料庫的間隔
+
+
+def _generate(
+    svc: Services,
+    cfg: Settings,
+    msg_id: str,
+    question: str,
+    history: list[ChatTurn],
+    kb_ids: list[str],
+    events: queue.Queue,
+) -> None:
+    """背景執行緒：產生回答、轉送事件給串流（若前端還在），並持續寫入資料庫。"""
+    parts: list[str] = []
+    last_flush = time.monotonic()
+    try:
+        for ev in RagEngine(svc).stream(question, history, kb_ids or None):
+            t = ev["type"]
+            if t == "query":
+                _update_message(cfg, msg_id, standalone_query=ev["standalone_query"])
+            elif t == "sources":
+                _update_message(cfg, msg_id, sources=ev["sources"])
+            elif t == "token":
+                parts.append(ev["text"])
+                if time.monotonic() - last_flush >= _FLUSH_EVERY:
+                    _update_message(cfg, msg_id, content="".join(parts))
+                    last_flush = time.monotonic()
+            elif t == "done":
+                ans: Answer = ev["answer"]
+                _update_message(
+                    cfg,
+                    msg_id,
+                    content=ans.answer,
+                    sources=[s.to_dict() for s in ans.sources],
+                    cited=ans.cited,
+                    found=ans.found,
+                    standalone_query=ans.standalone_query,
+                    status="done",
+                )
+                ev = {
+                    "type": "done",
+                    "message_id": msg_id,
+                    "answer": ans.answer,
+                    "found": ans.found,
+                    "cited": ans.cited,
+                }
+            events.put(ev)
+    except Exception as exc:  # noqa: BLE001 - 背景執行緒，錯誤要寫進訊息讓前端看到
+        log.exception("問答失敗")
+        _update_message(
+            cfg, msg_id, content="".join(parts) or f"⚠️ 產生回答時發生錯誤：{exc}", status="error"
+        )
+        events.put({"type": "error", "message": str(exc)})
+    finally:
+        events.put(None)
 
 
 @router.post("/search", response_model=list[SourceOut])

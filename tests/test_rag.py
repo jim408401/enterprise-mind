@@ -179,3 +179,22 @@ def test_reindex_knowledge_base(client, services, tmp_path):
     docs = client.post(f"/knowledge-bases/{hr}/reindex").json()
     assert all(d["status"] == "ready" for d in docs)
     assert services.vectors.count(kb_id=hr) == before
+
+
+def test_answer_continues_after_client_disconnects(client, services, tmp_path):
+    """前端切換頁面（斷線）後，回答仍在背景完成並存進對話。"""
+    import time
+
+    hr, _ = _seed(client, tmp_path)
+    with client.stream("POST", "/chat/stream", json={"question": "病假證明", "kb_ids": [hr]}) as r:
+        meta = json.loads(next(r.iter_lines()))  # 只讀第一行就斷線
+    conv_id, msg_id = meta["conversation_id"], meta["message_id"]
+
+    for _ in range(50):
+        msgs = client.get(f"/conversations/{conv_id}").json()["messages"]
+        if msgs[-1]["status"] == "done":
+            break
+        time.sleep(0.1)
+    last = msgs[-1]
+    assert last["id"] == msg_id and last["status"] == "done"
+    assert last["content"] == services.ollama.answer_reply and last["cited"] == [1]
