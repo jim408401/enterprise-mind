@@ -1,0 +1,140 @@
+"""Docling 解析：把 DoclingDocument 轉成 Block 清單，保留標題層級、頁碼與表格結構。"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from ..config import Settings
+from .base import Block, BlockKind, StageCallback, noop_stage
+from .ocr import OcrEngine, OcrUnavailable
+
+log = logging.getLogger(__name__)
+
+_converter_lock = threading.Lock()
+
+
+@lru_cache(maxsize=4)
+def _get_converter(artifacts_path: str | None, images_scale: float):
+    """建立並快取 DocumentConverter（模型載入很慢，每個行程只做一次）。"""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    opts = PdfPipelineOptions()
+    # OCR 由我們自己處理（VLM / ocrmac），避免 Docling 下載 OCR 模型並重複辨識
+    opts.do_ocr = False
+    opts.do_table_structure = True
+    opts.generate_picture_images = True
+    opts.images_scale = images_scale
+    if artifacts_path:
+        opts.artifacts_path = artifacts_path
+
+    return DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
+    )
+
+
+def convert_with_docling(path: Path, settings: Settings) -> Any:
+    converter = _get_converter(
+        str(settings.docling_artifacts_path) if settings.docling_artifacts_path else None,
+        settings.ocr_render_scale,
+    )
+    with _converter_lock:  # Docling 的模型不保證執行緒安全
+        result = converter.convert(str(path))
+    return result.document
+
+
+def docling_to_blocks(
+    doc: Any,
+    settings: Settings,
+    ocr_engine: OcrEngine | None = None,
+    skip_pages: set[int] | None = None,
+    on_stage: StageCallback = noop_stage,
+) -> list[Block]:
+    """走訪 DoclingDocument 的正文（不含頁首頁尾），轉成 Block。
+
+    skip_pages：這些頁面已改走 OCR，Docling 在該頁的結果略過。
+    """
+    from docling_core.types.doc import (
+        DocItemLabel,
+        PictureItem,
+        SectionHeaderItem,
+        TableItem,
+        TextItem,
+        TitleItem,
+    )
+
+    skip_pages = skip_pages or set()
+    blocks: list[Block] = []
+    stack: list[tuple[int, str]] = []  # (level, title)
+
+    def headings() -> list[str]:
+        return [t for _, t in stack]
+
+    def page_of(item: Any) -> int | None:
+        prov = getattr(item, "prov", None) or []
+        return prov[0].page_no if prov else None
+
+    for item, _depth in doc.iterate_items():
+        page = page_of(item)
+        if page is not None and page in skip_pages:
+            continue
+
+        if isinstance(item, TitleItem | SectionHeaderItem):
+            title = item.text.strip()
+            if not title:
+                continue
+            level = 0 if isinstance(item, TitleItem) else int(getattr(item, "level", 1) or 1)
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            blocks.append(
+                Block(BlockKind.HEADING, title, page=page, headings=headings(), level=level)
+            )
+            stack.append((level, title))
+
+        elif isinstance(item, TableItem):
+            md = item.export_to_markdown(doc=doc).strip()
+            caption = item.caption_text(doc).strip()
+            if caption:
+                md = f"{caption}\n\n{md}"
+            if md:
+                blocks.append(Block(BlockKind.TABLE, md, page=page, headings=headings()))
+
+        elif isinstance(item, PictureItem):
+            if not (settings.describe_pictures and ocr_engine):
+                continue
+            image: Image.Image | None = item.get_image(doc)
+            if image is None or min(image.size) < settings.picture_min_side:
+                continue
+            on_stage("ocr")
+            try:
+                desc = ocr_engine.describe(image).strip()
+            except OcrUnavailable as exc:
+                log.warning("圖片描述失敗（第 %s 頁）：%s", page, exc)
+                desc = ""
+            caption = item.caption_text(doc).strip()
+            text = "\n".join(x for x in (caption, desc) if x)
+            if text:
+                blocks.append(
+                    Block(BlockKind.FIGURE, f"[圖表說明] {text}", page=page, headings=headings())
+                )
+
+        elif isinstance(item, TextItem):
+            if item.label == DocItemLabel.CAPTION:
+                continue  # 已併入表格／圖片
+            text = item.text.strip()
+            if not text:
+                continue
+            kind = BlockKind.LIST if item.label == DocItemLabel.LIST_ITEM else BlockKind.TEXT
+            if kind == BlockKind.LIST:
+                marker = getattr(item, "marker", "") or "-"
+                text = f"{marker} {text}"
+            blocks.append(Block(kind, text, page=page, headings=headings()))
+
+    return blocks

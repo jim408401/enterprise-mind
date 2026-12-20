@@ -1,1 +1,184 @@
 # enterprise-mind
+
+完全離線、跑在 Mac 上的企業內部知識問答平台（Advanced RAG）。使用者自行上傳文件，系統在背景解析、切塊、向量化後存入知識庫。
+
+> 目前完成 **里程碑 1：文件入庫管線**。混合檢索＋Rerank＋引用回答（里程碑 2）、Streamlit 前端（里程碑 3）、評測（里程碑 4）接續開發。
+
+## 架構
+
+```
+上傳（FastAPI，多檔）
+  └─ SHA-256 去重 → 存檔 → SQLite 記錄（status: queued）
+       └─ Huey 背景佇列（SQLite，免額外服務）
+            ├─ 解析 parsing
+            │   ├─ PDF：逐頁檢查文字層
+            │   │    ├─ 文字頁 → Docling（版面、標題層級、表格結構）
+            │   │    └─ 掃描頁 → VLM OCR（Ollama gemma4:e4b）→ Markdown
+            │   ├─ Word → Docling（失敗改用 python-docx）
+            │   ├─ Excel → openpyxl（每張工作表一頁，表格分段且重複表頭）
+            │   ├─ 圖片 → VLM OCR
+            │   └─ 文件中的圖片／圖表 → VLM 產生描述文字一併入庫
+            ├─ OCR 備案：macOS Vision（ocrmac）
+            ├─ 結構化切塊：不跨章節、不跨工作表，保留檔名／頁碼／章節路徑
+            ├─ embedding（Ollama bge-m3，1024 維）
+            └─ 寫入 Qdrant（status: ready）
+```
+
+| 元件 | 選用 |
+| --- | --- |
+| LLM / VLM | Ollama＋`gemma4:e4b`（問答與 OCR 共用一個模型） |
+| Embedding | Ollama＋`bge-m3` |
+| 向量庫 | Qdrant（Docker），單一 collection、以 `kb_id` 過濾；已預留 sparse 向量欄位供混合檢索 |
+| 文件解析 | Docling、python-docx、openpyxl、pypdfium2；備案 OCR `ocrmac` |
+| 後端 | FastAPI、Huey＋SQLite、SQLAlchemy |
+| 開發 | uv、pytest、ruff |
+
+## 本機啟動（Mac，24GB RAM）
+
+### 1. 安裝工具與模型
+
+```bash
+brew install uv ollama
+ollama serve            # 或開啟 Ollama App
+ollama pull gemma4:e4b
+ollama pull bge-m3
+```
+
+### 2. 安裝專案
+
+```bash
+git clone https://github.com/jim408401/enterprise-mind.git
+cd enterprise-mind
+uv sync
+cp .env.example .env
+```
+
+### 3. 下載 Docling 模型（一次即可，之後完全離線）
+
+```bash
+uv run docling-tools models download layout tableformer -o data/docling-models
+```
+
+`.env` 裡的 `EM_DOCLING_ARTIFACTS_PATH=data/docling-models` 會讓 Docling 只讀本機模型。
+
+### 4. 啟動 Qdrant
+
+```bash
+docker compose up -d
+```
+
+管理介面：<http://localhost:6333/dashboard>
+
+### 5. 啟動 API 與背景 worker（兩個終端機）
+
+```bash
+uv run enterprise-mind check    # 檢查 Ollama 模型與 Qdrant
+uv run enterprise-mind api      # http://127.0.0.1:8000/docs
+uv run enterprise-mind worker   # 背景入庫；24GB 建議維持 1 個 worker
+```
+
+## API 使用範例
+
+完整互動式文件：<http://127.0.0.1:8000/docs>
+
+```bash
+# 建立知識庫
+curl -X POST localhost:8000/knowledge-bases \
+  -H 'content-type: application/json' \
+  -d '{"name": "人資", "description": "人事規章", "created_by": "jim"}'
+
+# 多檔上傳（PDF / Word / Excel / PNG / JPG）
+curl -X POST localhost:8000/knowledge-bases/<kb_id>/documents \
+  -F files=@員工手冊.pdf -F files=@請假規定.docx -F uploaded_by=jim
+
+# 查詢狀態：queued → parsing → ocr → embedding → ready / failed
+curl localhost:8000/knowledge-bases/<kb_id>/documents
+curl localhost:8000/documents/<doc_id>
+
+# 檢視切塊結果、重新索引、刪除
+curl localhost:8000/documents/<doc_id>/chunks
+curl -X POST localhost:8000/documents/<doc_id>/reindex
+curl -X DELETE localhost:8000/documents/<doc_id>
+
+# 除錯用向量檢索（里程碑 2 會換成混合檢索＋Rerank）
+curl -X POST localhost:8000/search -H 'content-type: application/json' \
+  -d '{"query": "病假要附什麼證明", "kb_ids": ["<kb_id>"]}'
+```
+
+| 端點 | 說明 |
+| --- | --- |
+| `POST /knowledge-bases` | 建立知識庫（名稱不可重複） |
+| `GET /knowledge-bases` | 列出知識庫（含文件數） |
+| `DELETE /knowledge-bases/{id}` | 刪除知識庫及其所有文件、檔案、向量 |
+| `POST /knowledge-bases/{id}/documents` | 多檔上傳，回傳每個檔案的處理結果 |
+| `GET /knowledge-bases/{id}/documents?status=` | 列出文件，可依狀態篩選 |
+| `GET /documents/{id}` | 文件狀態、頁數、chunk 數、OCR 頁數、錯誤訊息 |
+| `GET /documents/{id}/chunks` | 檢視切塊與 metadata |
+| `POST /documents/{id}/reindex` | 重新解析並索引 |
+| `DELETE /documents/{id}` | 刪除文件、檔案與向量 |
+| `GET /health` | Ollama 模型與 Qdrant 狀態 |
+
+### 上傳去重規則
+
+| 情況 | 結果 |
+| --- | --- |
+| 同知識庫已有相同內容（hash 相同） | `duplicate`，略過不處理 |
+| 相同內容但上次處理失敗 | `requeued`，重新排入佇列 |
+| 同檔名、內容不同 | `updated`，視為新版本，舊向量與舊檔清除後重新索引 |
+| 新文件 | `created` |
+| 不支援的格式、空檔、超過大小上限 | `rejected` |
+
+不同知識庫之間允許放同一份文件。
+
+## 每個 chunk 存的 metadata
+
+Qdrant payload：`text`、`document_id`、`kb_id`、`filename`、`page_start`、`page_end`、`section`（例如 `人事規章 > 第一章 請假 > 1.1 病假`）、`headings`、`sheet`（Excel）、`kinds`（text / table / figure…）、`ocr`、`uploaded_by`、`content_hash`、`chunk_index`。
+
+送進 embedding 的文字會在前面加上「文件：檔名／章節：路徑」，讓向量帶有上下文；`text` 欄位存原文，回答時引用用。
+
+## 設定
+
+所有設定都可用 `EM_` 開頭的環境變數或 `.env` 覆寫，完整清單見 [`src/enterprise_mind/config.py`](src/enterprise_mind/config.py)。常用的：
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `EM_VLM_MODEL` | `gemma4:e4b` | OCR 與圖表描述用的視覺模型 |
+| `EM_EMBED_MODEL` | `bge-m3` | Embedding 模型 |
+| `EM_QDRANT_URL` | `http://localhost:6333` | 設為 `:memory:` 可不用 Docker（資料不保留） |
+| `EM_OCR_ENGINE` | `auto` | `auto`＝先 VLM 失敗改 ocrmac；`vlm`；`ocrmac`（最快、不描述圖表） |
+| `EM_DESCRIBE_PICTURES` | `true` | 文字型文件裡的圖片是否交給 VLM 描述（關掉可大幅加速） |
+| `EM_SCANNED_PAGE_MIN_CHARS` | `20` | PDF 頁面文字少於此字數視為掃描頁 |
+| `EM_CHUNK_SIZE` / `EM_CHUNK_OVERLAP` | `800` / `120` | 切塊大小（字元） |
+| `EM_MAX_UPLOAD_MB` | `200` | 單檔上限 |
+
+## 開發
+
+```bash
+uv run pytest          # 測試不需要 Ollama、Qdrant 或 Docker
+uv run ruff check .
+uv run ruff format .
+```
+
+測試使用 Qdrant 記憶體模式、假的 Ollama 客戶端與 Huey 立即模式，涵蓋解析（Docling、掃描頁偵測、Excel、圖片 OCR）、切塊、上傳去重、更新版本、刪除、重新索引、失敗重試與知識庫過濾。
+
+## 專案結構
+
+```
+src/enterprise_mind/
+├── config.py          # 設定（EM_ 環境變數）
+├── db.py              # SQLAlchemy：KnowledgeBase、Document（含狀態）
+├── storage.py         # 上傳檔落地與 hash
+├── ollama.py          # Ollama 客戶端（VLM 對話、embedding）
+├── parsing/
+│   ├── pdf.py         # 掃描頁偵測、文字頁 Docling、掃描頁 OCR
+│   ├── docling_parser.py
+│   ├── office.py      # Word、Excel、圖片
+│   ├── ocr.py         # VLM OCR、ocrmac 備案、圖表描述
+│   └── base.py        # Block 資料結構、Markdown 轉區塊
+├── chunking.py        # 結構化切塊
+├── vectorstore.py     # Qdrant
+├── ingest.py          # 入庫管線（狀態流轉）
+├── tasks.py           # Huey 任務
+├── api/               # FastAPI
+└── cli.py             # enterprise-mind api | worker | check
+```
