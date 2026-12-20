@@ -81,7 +81,11 @@ def docling_to_blocks(
         prov = getattr(item, "prov", None) or []
         return prov[0].page_no if prov else None
 
-    for item, _depth in doc.iterate_items():
+    items = [item for item, _depth in doc.iterate_items()]
+    pictures_total = sum(isinstance(i, PictureItem) for i in items)
+    pictures_seen = 0
+
+    for item in items:
         page = page_of(item)
         if page is not None and page in skip_pages:
             continue
@@ -109,10 +113,11 @@ def docling_to_blocks(
         elif isinstance(item, PictureItem):
             if not (settings.describe_pictures and ocr_engine):
                 continue
+            pictures_seen += 1
             image: Image.Image | None = item.get_image(doc)
             if image is None or min(image.size) < settings.picture_min_side:
                 continue
-            on_stage("ocr")
+            on_stage("describing", f"{pictures_seen}/{pictures_total} 張")
             try:
                 desc = ocr_engine.describe(image).strip()
             except OcrUnavailable as exc:

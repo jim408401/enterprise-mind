@@ -48,17 +48,17 @@ def ingest_document(doc_id: str, services: Services) -> int:
 
     t0 = time.monotonic()
     try:
-        _set_status(services, doc_id, DocumentStatus.PARSING, error=None)
+        _set_status(services, doc_id, DocumentStatus.PARSING, error=None, progress=None)
 
-        def on_stage(stage: str) -> None:
-            _set_status(services, doc_id, DocumentStatus(stage))
+        def on_stage(stage: str, detail: str | None = None) -> None:
+            _set_status(services, doc_id, DocumentStatus(stage), progress=detail)
 
         parsed = parse_file(path, settings, services.ocr, on_stage=on_stage, suffix=suffix)
         chunks = chunk_blocks(parsed.blocks, settings.chunk_size, settings.chunk_overlap)
         if not chunks:
             raise ValueError("文件解析後沒有任何文字內容")
 
-        _set_status(services, doc_id, DocumentStatus.EMBEDDING)
+        _set_status(services, doc_id, DocumentStatus.EMBEDDING, progress=f"{len(chunks)} 塊")
         texts = [c.embedding_text(meta.filename) for c in chunks]
         vectors = services.ollama.embed(texts)
         sparse = [document_sparse(t) for t in texts]  # BM25 關鍵字檢索用
@@ -71,6 +71,7 @@ def ingest_document(doc_id: str, services: Services) -> int:
             services,
             doc_id,
             DocumentStatus.READY,
+            progress=None,
             num_chunks=n,
             num_pages=parsed.num_pages,
             ocr_pages=parsed.ocr_pages,
@@ -82,5 +83,11 @@ def ingest_document(doc_id: str, services: Services) -> int:
         return n
     except Exception as exc:
         log.exception("%s 入庫失敗", meta.filename)
-        _set_status(services, doc_id, DocumentStatus.FAILED, error=f"{type(exc).__name__}: {exc}")
+        _set_status(
+            services,
+            doc_id,
+            DocumentStatus.FAILED,
+            error=f"{type(exc).__name__}: {exc}",
+            progress=None,
+        )
         return 0

@@ -75,7 +75,7 @@ def processing_status(kb_id: str) -> None:
         st.success(f"沒有處理中的文件，此知識庫共 {ready} 份文件可供問答。")
         return
     for d in active:
-        st.write(f"{api.STATUS_LABEL[d['status']]}　{d['filename']}")
+        st.write(f"{api.status_text(d)}　{d['filename']}")
     if active:
         st.progress(
             sum(d["status"] == "ready" for d in docs) / max(len(docs), 1),

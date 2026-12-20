@@ -86,12 +86,12 @@ def test_parse_pdf_routes_scanned_pages_to_ocr(tmp_path, settings, monkeypatch):
 
     monkeypatch.setattr(pdf_mod, "convert_with_docling", lambda p, s: _fake_pdf_doc())
     ocr = FakeOcr()
-    stages: list[str] = []
-    parsed = parse_file(path, settings, ocr, on_stage=stages.append)
+    stages: list[tuple] = []
+    parsed = parse_file(path, settings, ocr, on_stage=lambda *a: stages.append(a))
 
     assert parsed.num_pages == 3 and parsed.ocr_pages == 1
     assert ocr.ocr_calls == 1
-    assert "ocr" in stages
+    assert ("ocr", "第 1/1 頁") in stages
     page3 = [b for b in parsed.blocks if b.page == 3]
     assert page3 and all(b.ocr for b in page3)
     # 掃描頁延續前一頁的章節路徑
@@ -144,3 +144,24 @@ def test_unsupported_extension(settings):
 
     with pytest.raises(UnsupportedFileType):
         parse_file(Path("a.pptx"), settings, FakeOcr())
+
+
+def test_picture_description_reports_progress(settings):
+    from PIL import Image as PILImage
+
+    doc = _fake_pdf_doc()
+    for _ in range(2):
+        doc.add_picture(image=None, prov=_prov(1))
+    # 用假的 get_image 取代：回傳夠大的圖片
+    from docling_core.types.doc import PictureItem
+
+    orig = PictureItem.get_image
+    PictureItem.get_image = lambda self, d, prov_index=0: PILImage.new("RGB", (400, 400))
+    try:
+        stages: list[tuple] = []
+        ocr = FakeOcr()
+        blocks = docling_to_blocks(doc, settings, ocr, on_stage=lambda *a: stages.append(a))
+    finally:
+        PictureItem.get_image = orig
+    assert stages == [("describing", "1/2 張"), ("describing", "2/2 張")]
+    assert sum(b.kind == BlockKind.FIGURE for b in blocks) == 2

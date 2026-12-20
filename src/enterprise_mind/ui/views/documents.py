@@ -46,7 +46,7 @@ st.dataframe(
     [
         {
             "檔名": d["filename"],
-            "狀態": api.STATUS_LABEL.get(d["status"], d["status"]),
+            "狀態": api.status_text(d),
             "頁數": d["num_pages"],
             "Chunks": d["num_chunks"],
             "OCR 頁": d["ocr_pages"],

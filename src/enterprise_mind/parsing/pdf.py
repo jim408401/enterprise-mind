@@ -61,8 +61,10 @@ def parse_pdf(
         blocks = docling_to_blocks(doc, settings, ocr_engine, skip_pages=scanned, on_stage=on_stage)
 
     if scanned:
-        on_stage("ocr")
-        for page_no, image in render_pages(path, scanned, settings.ocr_render_scale):
+        for k, (page_no, image) in enumerate(
+            render_pages(path, scanned, settings.ocr_render_scale), start=1
+        ):
+            on_stage("ocr", f"第 {k}/{len(scanned)} 頁")
             # 延續前一頁最後的章節路徑，讓掃描頁的 chunk 也有章節資訊
             prev = [b for b in blocks if b.page is not None and b.page < page_no]
             base = (
