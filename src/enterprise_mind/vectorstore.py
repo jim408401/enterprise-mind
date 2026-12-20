@@ -71,19 +71,27 @@ class VectorStore:
         self._ready = True
 
     def upsert_chunks(
-        self, meta: DocMeta, chunks: Sequence[Chunk], vectors: Sequence[Sequence[float]]
+        self,
+        meta: DocMeta,
+        chunks: Sequence[Chunk],
+        vectors: Sequence[Sequence[float]],
+        sparse: Sequence[models.SparseVector] | None = None,
     ) -> int:
-        if len(chunks) != len(vectors):
+        if len(chunks) != len(vectors) or (sparse is not None and len(sparse) != len(chunks)):
             raise ValueError("chunks 與 vectors 數量不一致")
         self.ensure_collection()
-        points = [
-            models.PointStruct(
-                id=point_id(meta.document_id, c.index),
-                vector={DENSE: list(v)},
-                payload=self._payload(meta, c),
+        points = []
+        for i, (c, v) in enumerate(zip(chunks, vectors, strict=True)):
+            vec: dict[str, Any] = {DENSE: list(v)}
+            if sparse is not None and sparse[i].indices:
+                vec[SPARSE] = sparse[i]
+            points.append(
+                models.PointStruct(
+                    id=point_id(meta.document_id, c.index),
+                    vector=vec,
+                    payload=self._payload(meta, c),
+                )
             )
-            for c, v in zip(chunks, vectors, strict=True)
-        ]
         for i in range(0, len(points), 256):
             self.client.upsert(self.collection, points=points[i : i + 256], wait=True)
         return len(points)
@@ -148,21 +156,65 @@ class VectorStore:
         )
         return sorted((p.payload or {} for p in points), key=lambda p: p.get("chunk_index", 0))
 
+    def _kb_filter(self, kb_ids: Sequence[str] | None) -> models.Filter | None:
+        if not kb_ids:
+            return None
+        return models.Filter(
+            must=[models.FieldCondition(key="kb_id", match=models.MatchAny(any=list(kb_ids)))]
+        )
+
     def search(
         self, vector: Sequence[float], kb_ids: Sequence[str] | None = None, limit: int = 10
     ) -> list[models.ScoredPoint]:
-        """簡單的 dense 檢索，里程碑 2 會換成混合檢索＋Rerank。"""
+        """純 dense 檢索。"""
         self.ensure_collection()
-        flt = None
-        if kb_ids:
-            flt = models.Filter(
-                must=[models.FieldCondition(key="kb_id", match=models.MatchAny(any=list(kb_ids)))]
-            )
         return self.client.query_points(
             self.collection,
             query=list(vector),
             using=DENSE,
-            query_filter=flt,
+            query_filter=self._kb_filter(kb_ids),
+            limit=limit,
+            with_payload=True,
+        ).points
+
+    def search_sparse(
+        self, sparse: models.SparseVector, kb_ids: Sequence[str] | None = None, limit: int = 10
+    ) -> list[models.ScoredPoint]:
+        """純 BM25（sparse）檢索。"""
+        self.ensure_collection()
+        if not sparse.indices:
+            return []
+        return self.client.query_points(
+            self.collection,
+            query=sparse,
+            using=SPARSE,
+            query_filter=self._kb_filter(kb_ids),
+            limit=limit,
+            with_payload=True,
+        ).points
+
+    def hybrid_search(
+        self,
+        vector: Sequence[float],
+        sparse: models.SparseVector,
+        kb_ids: Sequence[str] | None = None,
+        limit: int = 30,
+        prefetch_limit: int = 40,
+    ) -> list[models.ScoredPoint]:
+        """dense＋BM25 各取 prefetch_limit 筆，在 Qdrant 端用 RRF 融合。"""
+        self.ensure_collection()
+        flt = self._kb_filter(kb_ids)
+        prefetch = [
+            models.Prefetch(query=list(vector), using=DENSE, filter=flt, limit=prefetch_limit)
+        ]
+        if sparse.indices:
+            prefetch.append(
+                models.Prefetch(query=sparse, using=SPARSE, filter=flt, limit=prefetch_limit)
+            )
+        return self.client.query_points(
+            self.collection,
+            prefetch=prefetch,
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=limit,
             with_payload=True,
         ).points

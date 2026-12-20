@@ -23,6 +23,25 @@ class Settings(BaseSettings):
     embed_model: str = "bge-m3"
     embed_batch_size: int = 16
 
+    # --- 問答（LLM）---
+    llm_model: str = "gemma4:e4b"
+    llm_temperature: float = 0.1
+    llm_num_ctx: int = 8192  # 上下文長度；24GB Mac 跑 e4b 用 8K 很寬裕
+    # 是否啟用模型的思考模式；None＝不傳此參數，交給模型預設
+    llm_think: bool | None = None
+
+    # --- 檢索與 Rerank ---
+    retrieval_prefetch: int = 40  # dense 與 BM25 各自取回的候選數
+    retrieval_candidates: int = 30  # RRF 融合後送進 Rerank 的數量
+    context_top_k: int = 6  # Rerank 後放進提示詞的 chunk 數
+    rerank_enabled: bool = True
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_device: str = "auto"  # auto：Apple Silicon 用 mps，否則 cpu
+    reranker_max_length: int = 512
+    # Rerank 分數（0~1）低於此值的 chunk 視為不相關；全部不相關就回答「找不到」
+    relevance_threshold: float = 0.02
+    history_turns: int = 6  # 多輪對話帶入的歷史訊息數（user＋assistant 各算一則）
+
     # --- Qdrant ---
     # 預設連 Docker 服務；設成 ":memory:" 可在測試或臨時環境使用記憶體模式。
     qdrant_url: str = "http://localhost:6333"

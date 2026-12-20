@@ -19,6 +19,10 @@ dependencies = [
     "openpyxl>=3.1",
     "pillow>=10.0",
     "ocrmac>=1.0; sys_platform == 'darwin'",
+    "jieba>=0.42.1",
+    "sentence-transformers>=3.0",
+    "streamlit>=1.40",
+    "opencc-python-reimplemented>=0.1.7",
 ]
 
 [project.scripts]

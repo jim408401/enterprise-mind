@@ -11,6 +11,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from sqlalchemy import (
+    JSON,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -91,6 +93,43 @@ class Document(Base):
     )
 
     knowledge_base: Mapped[KnowledgeBase] = relationship(back_populates="documents")
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(200), default="新對話")
+    kb_ids: Mapped[list[str]] = mapped_column(JSON, default=list)  # 空＝全部知識庫
+    created_by: Mapped[str] = mapped_column(String(200), default="anonymous")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now
+    )
+
+    messages: Mapped[list[Message]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.created_at",
+    )
+
+
+class Message(Base):
+    __tablename__ = "messages"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(20))  # user | assistant
+    content: Mapped[str] = mapped_column(Text)
+    sources: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    cited: Mapped[list[int]] = mapped_column(JSON, default=list)
+    found: Mapped[bool] = mapped_column(Boolean, default=True)
+    standalone_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
 
 @lru_cache

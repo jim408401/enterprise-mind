@@ -20,7 +20,11 @@ def main(argv: list[str] | None = None) -> int:
     p_worker = sub.add_parser("worker", help="啟動 Huey 背景入庫 worker")
     p_worker.add_argument("-w", "--workers", type=int, default=1, help="24GB Mac 建議 1")
 
+    p_ui = sub.add_parser("ui", help="啟動 Streamlit 前端")
+    p_ui.add_argument("--port", type=int, default=8501)
+
     sub.add_parser("check", help="檢查 Ollama 模型與 Qdrant 連線")
+    sub.add_parser("download-models", help="下載 Reranker 與 Docling 模型（之後可完全離線）")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -47,6 +51,54 @@ def main(argv: list[str] | None = None) -> int:
             "thread",
         ]
         return subprocess.call(cmd)
+
+    if args.cmd == "ui":
+        from pathlib import Path
+
+        app = Path(__file__).parent / "ui" / "app.py"
+        cmd = [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            str(app),
+            "--server.port",
+            str(args.port),
+            "--server.address",
+            "127.0.0.1",
+            "--browser.gatherUsageStats",
+            "false",
+            "--client.toolbarMode",
+            "minimal",
+        ]
+        return subprocess.call(cmd)
+
+    if args.cmd == "download-models":
+        from pathlib import Path
+
+        from huggingface_hub import snapshot_download
+
+        from .config import get_settings
+
+        s = get_settings()
+        print(f"下載 Reranker {s.reranker_model} …")
+        snapshot_download(s.reranker_model)
+        target = s.docling_artifacts_path or (s.data_dir / "docling-models")
+        print(f"下載 Docling 模型到 {target} …")
+        rc = subprocess.call(
+            [
+                str(Path(sys.executable).with_name("docling-tools")),
+                "models",
+                "download",
+                "layout",
+                "tableformer",
+                "-o",
+                str(target),
+            ]
+        )
+        if rc == 0:
+            print(f"完成。請在 .env 設定 EM_DOCLING_ARTIFACTS_PATH={target}")
+        return rc
 
     if args.cmd == "check":
         from .ollama import OllamaError
