@@ -1,1 +1,1 @@
-"""評測：自動出題、檢索評測、Chunking 策略比較、回答評測（RAGAS）。"""
+"""Evaluation: test-set generation, retrieval metrics, chunking comparison and answer quality (RAGAS)."""

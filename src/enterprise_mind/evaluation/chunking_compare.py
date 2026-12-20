@@ -1,8 +1,8 @@
-"""Chunking 策略比較：同一批文件用不同策略切塊，各自建一個暫存 collection，
-再用同一份評測集比較檢索表現。
+"""Chunking comparison: chunk the same documents with each strategy into a temporary
+collection, then compare retrieval on the same test set.
 
-解析結果會用入庫時存下的快取（data/parsed），不必重新解析與 OCR；
-舊文件沒有快取時才重新解析一次並補存。
+Parsed documents come from the ingest cache (data/parsed), so nothing is re-parsed or
+re-OCRed; documents without a cache are parsed once and cached.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from sqlalchemy import select
 from ..chunking import STRATEGIES, make_chunks
 from ..db import Document, DocumentStatus, session_scope
 from ..ingest import parsed_path
+from ..labels import strategy_label
 from ..parsing import parse_file
 from ..parsing.base import ParsedDocument, load_parsed, save_parsed
 from ..services import Services
@@ -27,19 +28,13 @@ from .testset import TestItem
 
 log = logging.getLogger(__name__)
 
-STRATEGY_LABELS = {
-    "structure": "依文件結構切分",
-    "recursive": "遞迴字元切分",
-    "fixed": "固定長度＋重疊",
-}
-
 
 def _load_or_parse(services: Services, doc: dict, progress) -> ParsedDocument:
     path = parsed_path(services.settings, doc["id"])
     parsed = load_parsed(path)
     if parsed is not None:
         return parsed
-    progress(f"重新解析 {doc['filename']}（舊文件沒有解析快取，只需做一次）")
+    progress(f"Re-parsing {doc['filename']} (no parse cache yet; one-time)")
     parsed = parse_file(
         Path(doc["stored_path"]),
         services.settings,
@@ -82,22 +77,26 @@ def compare_chunking(
             )
         ]
     if not docs:
-        raise ValueError("選定的知識庫沒有處理完成的文件")
+        raise ValueError("The selected knowledge bases have no processed documents")
 
     parsed = {d["id"]: _load_or_parse(services, d, progress) for d in docs}
 
     results = []
     for strategy in strategies:
-        label = STRATEGY_LABELS.get(strategy, strategy)
-        vs = VectorStore(s, client=services.vectors.client)
-        vs.collection = f"{s.qdrant_collection}__eval_{strategy}"
+        label = strategy_label(strategy)
+        vs = VectorStore(
+            s,
+            client=services.vectors.client,
+            dim_provider=services.vectors._dim,
+            collection=f"{s.qdrant_collection}__eval_{strategy}",
+        )
         if vs.client.collection_exists(vs.collection):
             vs.client.delete_collection(vs.collection)
         vs.ensure_collection()
         lengths: list[int] = []
         try:
             for i, d in enumerate(docs, start=1):
-                progress(f"［{label}］切塊與向量化 {i}/{len(docs)}：{d['filename']}")
+                progress(f"[{label}] Chunking and embedding {i}/{len(docs)}: {d['filename']}")
                 chunks = make_chunks(parsed[d["id"]].blocks, strategy, size, ov)
                 if not chunks:
                     continue
@@ -116,7 +115,7 @@ def compare_chunking(
                 modes=("hybrid", "hybrid_rerank"),
                 vectors=vs,
                 on_progress=progress,
-                label=f"［{label}］",
+                label=f"[{label}] ",
             )
         finally:
             if not keep_collections:

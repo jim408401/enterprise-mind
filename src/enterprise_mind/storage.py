@@ -1,4 +1,4 @@
-"""上傳檔案的落地與 hash 計算。"""
+"""Persist uploads and compute their hash."""
 
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ class FileTooLarge(ValueError):
 
 
 def save_stream(src: BinaryIO, tmp_dir: Path, max_bytes: int) -> tuple[Path, str, int]:
-    """把上傳串流寫到暫存檔，同時計算 SHA-256。回傳（暫存路徑, hash, 位元組數）。"""
+    """Write an upload stream to a temp file while computing SHA-256.
+
+    Returns (temp path, hash, size in bytes)."""
     tmp_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256()
     size = 0
@@ -25,7 +27,7 @@ def save_stream(src: BinaryIO, tmp_dir: Path, max_bytes: int) -> tuple[Path, str
             while chunk := src.read(1024 * 1024):
                 size += len(chunk)
                 if size > max_bytes:
-                    raise FileTooLarge(f"檔案超過上限 {max_bytes // (1024 * 1024)} MB")
+                    raise FileTooLarge(f"File exceeds the {max_bytes // (1024 * 1024)} MB limit")
                 h.update(chunk)
                 out.write(chunk)
     except BaseException:

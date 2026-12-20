@@ -1,4 +1,4 @@
-"""Word / Excel / 圖片解析。"""
+"""Word / Excel / image parsing."""
 
 from __future__ import annotations
 
@@ -21,16 +21,16 @@ log = logging.getLogger(__name__)
 def parse_docx(
     path: Path, settings: Settings, ocr_engine: OcrEngine, on_stage: StageCallback = noop_stage
 ) -> ParsedDocument:
-    """Docling 為主（保留結構與內嵌圖片），失敗時改用 python-docx。"""
+    """Docling first (keeps structure and embedded pictures); python-docx as a fallback."""
     on_stage("parsing")
     try:
         doc = convert_with_docling(path, settings)
         blocks = docling_to_blocks(doc, settings, ocr_engine, on_stage=on_stage)
         if blocks:
             return ParsedDocument(blocks=blocks)
-        log.warning("Docling 解析 %s 沒有內容，改用 python-docx", path.name)
-    except Exception as exc:  # noqa: BLE001 - 任何 Docling 失敗都退回備案
-        log.warning("Docling 解析 %s 失敗，改用 python-docx：%s", path.name, exc)
+        log.warning("Docling returned no content for %s; falling back to python-docx", path.name)
+    except Exception as exc:  # noqa: BLE001 - any Docling failure falls back
+        log.warning("Docling failed on %s; falling back to python-docx: %s", path.name, exc)
     return ParsedDocument(blocks=parse_docx_basic(path))
 
 
@@ -79,7 +79,7 @@ def _heading_level(style: str) -> int | None:
     s = style.lower()
     if s == "title":
         return 0
-    for prefix in ("heading ", "標題 "):
+    for prefix in ("heading ", "標題 "):  # English and Chinese Word heading styles
         if s.startswith(prefix):
             try:
                 return int(s[len(prefix) :].strip())
@@ -118,7 +118,8 @@ def _cell_str(value) -> str:
 def parse_xlsx(
     path: Path, settings: Settings, ocr_engine: OcrEngine, on_stage: StageCallback = noop_stage
 ) -> ParsedDocument:
-    """openpyxl 逐工作表讀取。每張工作表視為一「頁」，表格依列數分段並重複表頭。"""
+    """Read each worksheet with openpyxl. Each sheet is one "page"; long tables are split
+    by rows and repeat the header."""
     import openpyxl
 
     on_stage("parsing")
@@ -130,7 +131,7 @@ def parse_xlsx(
             rows = [r for r in rows if any(r)]
             if not rows:
                 continue
-            # 去掉整欄都是空的欄位
+            # drop fully empty columns
             width = max(len(r) for r in rows)
             rows = [r + [""] * (width - len(r)) for r in rows]
             keep = [j for j in range(width) if any(r[j] for r in rows)]
@@ -151,7 +152,7 @@ def parse_xlsx(
         wb.close()
 
 
-# ---------------- 圖片 ----------------
+# ---------------- Images ----------------
 
 
 def parse_image(

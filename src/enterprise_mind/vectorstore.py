@@ -1,13 +1,16 @@
-"""Qdrant 向量庫。
+"""Qdrant vector store.
 
-- 所有知識庫共用一個 collection，以 payload 的 kb_id 過濾（之後加權限也是同一套過濾）
-- 具名向量：dense（bge-m3，1024 維，cosine）＋ sparse（預留給里程碑 2 的混合檢索）
+- One collection per embedding model; every knowledge base shares it and is
+  separated by the `kb_id` payload filter
+- Named vectors: `dense` (embedding model, cosine) and `sparse` (BM25, IDF in Qdrant)
+- Works with a Qdrant server, embedded local storage (no Docker) or in-memory mode
 """
 
 from __future__ import annotations
 
+import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +21,7 @@ from .config import Settings
 
 DENSE = "dense"
 SPARSE = "sparse"
+LEGACY_MODEL = "bge-m3"  # collections created before per-model names used this model
 _NS = uuid.UUID("6f1c3c3e-8d0b-4d8e-9b8a-2f4e7f5d9a10")
 
 
@@ -34,18 +38,59 @@ def point_id(document_id: str, index: int) -> str:
     return str(uuid.uuid5(_NS, f"{document_id}:{index}"))
 
 
+_clients: dict[tuple, QdrantClient] = {}
+_clients_lock = threading.Lock()
+
+
 def make_client(settings: Settings) -> QdrantClient:
+    """One client per process and location: embedded storage allows a single opener."""
     if settings.qdrant_url == ":memory:":
         return QdrantClient(location=":memory:")
-    return QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=60)
+    key = (settings.qdrant_url, str(settings.qdrant_local_path), settings.qdrant_api_key)
+    with _clients_lock:
+        if key not in _clients:
+            if settings.qdrant_local:
+                settings.qdrant_local_path.mkdir(parents=True, exist_ok=True)
+                _clients[key] = QdrantClient(path=str(settings.qdrant_local_path))
+            else:
+                _clients[key] = QdrantClient(
+                    url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=60
+                )
+        return _clients[key]
 
 
 class VectorStore:
-    def __init__(self, settings: Settings, client: QdrantClient | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        client: QdrantClient | None = None,
+        dim_provider: Callable[[], int] | None = None,
+        collection: str | None = None,
+    ):
         self.settings = settings
         self.client = client or make_client(settings)
-        self.collection = settings.qdrant_collection
+        self._dim_provider = dim_provider
+        self.collection = collection or self._resolve_collection()
         self._ready = False
+
+    def _resolve_collection(self) -> str:
+        name = self.settings.collection_name
+        legacy = self.settings.qdrant_collection
+        # Data indexed before collections were named per model keeps working
+        if (
+            self.settings.embed_model.split(":")[0] == LEGACY_MODEL
+            and not self.client.collection_exists(name)
+            and self.client.collection_exists(legacy)
+        ):
+            return legacy
+        return name
+
+    def _dim(self) -> int:
+        if self.settings.embed_dim:
+            return self.settings.embed_dim
+        if self._dim_provider is None:
+            raise RuntimeError("Embedding dimension unknown: set EM_EMBED_DIM")
+        return self._dim_provider()
 
     def ensure_collection(self) -> None:
         if self._ready:
@@ -54,20 +99,20 @@ class VectorStore:
             self.client.create_collection(
                 collection_name=self.collection,
                 vectors_config={
-                    DENSE: models.VectorParams(
-                        size=self.settings.embed_dim, distance=models.Distance.COSINE
-                    )
+                    DENSE: models.VectorParams(size=self._dim(), distance=models.Distance.COSINE)
                 },
                 sparse_vectors_config={
                     SPARSE: models.SparseVectorParams(modifier=models.Modifier.IDF)
                 },
             )
-            # 記憶體模式不支援 payload index（也不需要）
-            fields = () if self.settings.qdrant_url == ":memory:" else ("kb_id", "document_id")
-            for field in fields:
-                self.client.create_payload_index(
-                    self.collection, field_name=field, field_schema=models.PayloadSchemaType.KEYWORD
-                )
+            # payload indexes only exist on a server
+            if self.settings.qdrant_url not in (":memory:", "local"):
+                for field in ("kb_id", "document_id"):
+                    self.client.create_payload_index(
+                        self.collection,
+                        field_name=field,
+                        field_schema=models.PayloadSchemaType.KEYWORD,
+                    )
         self._ready = True
 
     def upsert_chunks(
@@ -78,7 +123,7 @@ class VectorStore:
         sparse: Sequence[models.SparseVector] | None = None,
     ) -> int:
         if len(chunks) != len(vectors) or (sparse is not None and len(sparse) != len(chunks)):
-            raise ValueError("chunks 與 vectors 數量不一致")
+            raise ValueError("chunks and vectors differ in length")
         self.ensure_collection()
         points = []
         for i, (c, v) in enumerate(zip(chunks, vectors, strict=True)):
@@ -131,6 +176,18 @@ class VectorStore:
             wait=True,
         )
 
+    def delete_everywhere(self, **match: str) -> None:
+        """Delete matching points from every embedding model's collection, so switching
+        back to an earlier model never brings deleted documents back."""
+        prefix = self.settings.qdrant_collection
+        for c in self.client.get_collections().collections:
+            if (c.name == prefix or c.name.startswith(prefix + "__")) and "__eval_" not in c.name:
+                self.client.delete(
+                    c.name,
+                    points_selector=models.FilterSelector(filter=self._filter(**match)),
+                    wait=True,
+                )
+
     def delete_kb(self, kb_id: str) -> None:
         self.ensure_collection()
         self.client.delete(
@@ -166,7 +223,7 @@ class VectorStore:
     def search(
         self, vector: Sequence[float], kb_ids: Sequence[str] | None = None, limit: int = 10
     ) -> list[models.ScoredPoint]:
-        """純 dense 檢索。"""
+        """Dense search only."""
         self.ensure_collection()
         return self.client.query_points(
             self.collection,
@@ -180,7 +237,7 @@ class VectorStore:
     def search_sparse(
         self, sparse: models.SparseVector, kb_ids: Sequence[str] | None = None, limit: int = 10
     ) -> list[models.ScoredPoint]:
-        """純 BM25（sparse）檢索。"""
+        """BM25 (sparse) search only."""
         self.ensure_collection()
         if not sparse.indices:
             return []
@@ -201,7 +258,7 @@ class VectorStore:
         limit: int = 30,
         prefetch_limit: int = 40,
     ) -> list[models.ScoredPoint]:
-        """dense＋BM25 各取 prefetch_limit 筆，在 Qdrant 端用 RRF 融合。"""
+        """Dense and BM25 each fetch prefetch_limit candidates, fused with RRF in Qdrant."""
         self.ensure_collection()
         flt = self._kb_filter(kb_ids)
         prefetch = [

@@ -1,4 +1,4 @@
-"""PDF 解析：逐頁判斷是否為掃描頁。文字頁走 Docling，掃描頁走 VLM OCR。"""
+"""PDF parsing: detect scanned pages; text pages go through Docling, scanned pages through OCR."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 
 
 def detect_scanned_pages(path: Path, min_chars: int) -> tuple[int, set[int]]:
-    """回傳（總頁數, 掃描頁頁碼集合，1 起算）。"""
+    """Return (page count, set of 1-based scanned page numbers)."""
     pdf = pdfium.PdfDocument(str(path))
     try:
         scanned: set[int] = set()
@@ -52,7 +52,7 @@ def parse_pdf(
     on_stage: StageCallback = noop_stage,
 ) -> ParsedDocument:
     num_pages, scanned = detect_scanned_pages(path, settings.scanned_page_min_chars)
-    log.info("%s：共 %d 頁，掃描頁 %d 頁", path.name, num_pages, len(scanned))
+    log.info("%s: %d pages, %d scanned", path.name, num_pages, len(scanned))
 
     blocks: list[Block] = []
     if len(scanned) < num_pages:
@@ -64,8 +64,8 @@ def parse_pdf(
         for k, (page_no, image) in enumerate(
             render_pages(path, scanned, settings.ocr_render_scale), start=1
         ):
-            on_stage("ocr", f"第 {k}/{len(scanned)} 頁")
-            # 延續前一頁最後的章節路徑，讓掃描頁的 chunk 也有章節資訊
+            on_stage("ocr", f"page {k}/{len(scanned)}")
+            # carry the previous page's section path so scanned chunks keep section info
             prev = [b for b in blocks if b.page is not None and b.page < page_no]
             base = (
                 (prev[-1].headings + ([prev[-1].text] if prev[-1].kind == "heading" else []))
@@ -75,6 +75,6 @@ def parse_pdf(
             md = ocr_engine.ocr(image)
             page_blocks = markdown_to_blocks(md, page=page_no, base_headings=base, ocr=True)
             blocks.extend(page_blocks)
-        blocks.sort(key=lambda b: b.page or 0)  # sort 為穩定排序，同頁維持原順序
+        blocks.sort(key=lambda b: b.page or 0)  # stable sort keeps the order within a page
 
     return ParsedDocument(blocks=blocks, num_pages=num_pages, ocr_pages=len(scanned))

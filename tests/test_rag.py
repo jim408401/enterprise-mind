@@ -1,7 +1,15 @@
 import json
 from pathlib import Path
 
-from enterprise_mind.rag import NOT_FOUND, ChatTurn, RagEngine, Source, extract_citations
+from enterprise_mind.rag import (
+    NO_ANSWER,
+    NOT_FOUND_MESSAGES,
+    ChatTurn,
+    RagEngine,
+    Source,
+    extract_citations,
+    not_found_message,
+)
 from enterprise_mind.sparse import document_sparse, query_sparse, tokenize
 
 from .fixtures import make_docx, make_xlsx
@@ -46,9 +54,9 @@ def test_extract_citations():
 
 def test_source_label():
     s = Source(1, "d", "k", "手冊.pdf", "t", page_start=3, page_end=4, section="第一章")
-    assert s.label == "手冊.pdf（第 3–4 頁，第一章）"
+    assert s.label == "手冊.pdf (p. 3–4, 第一章)"
     x = Source(1, "d", "k", "表.xlsx", "t", page_start=1, sheet="設備清單")
-    assert x.label == "表.xlsx（工作表「設備清單」）"
+    assert x.label == "表.xlsx (sheet 設備清單)"
 
 
 # ---------- 檢索 ----------
@@ -94,22 +102,39 @@ def test_answer_with_citations(client, services, tmp_path):
     assert ans.found and ans.cited == [1]
     assert "診斷證明" in ans.answer
     prompt = services.ollama.last_messages
-    assert prompt[0]["role"] == "system" and "只能根據" in prompt[0]["content"]
-    assert "[1] 來源：rules.docx" in prompt[-1]["content"]
+    assert prompt[0]["role"] == "system" and "Use only" in prompt[0]["content"]
+    assert "[1] Source: rules.docx" in prompt[-1]["content"]
 
 
 def test_answer_not_found_skips_llm(client, services, tmp_path):
     _seed(client, tmp_path)
     ans = RagEngine(services).answer("量子力學薛丁格方程式")
-    assert not ans.found and ans.answer == NOT_FOUND and ans.sources == []
+    assert not ans.found and ans.answer == NOT_FOUND_MESSAGES["zh"] and ans.sources == []
     assert services.ollama.last_messages is None  # 沒有呼叫 LLM
 
 
 def test_llm_says_not_found(client, services, tmp_path):
     hr, _ = _seed(client, tmp_path)
-    services.ollama.answer_reply = NOT_FOUND
+    services.ollama.answer_reply = NO_ANSWER
     ans = RagEngine(services).answer("病假證明", kb_ids=[hr])
     assert not ans.found and ans.cited == []
+    assert ans.answer == NOT_FOUND_MESSAGES["zh"]  # the marker is never shown
+
+
+def test_not_found_message_follows_question_language():
+    assert not_found_message("What is the sick leave policy?") == NOT_FOUND_MESSAGES["en"]
+    assert not_found_message("病假規定？") == NOT_FOUND_MESSAGES["zh"]
+
+
+def test_marker_is_not_streamed(client, services, tmp_path):
+    hr, _ = _seed(client, tmp_path)
+    services.ollama.answer_reply = NO_ANSWER
+    tokens = [
+        e["text"]
+        for e in RagEngine(services).stream("病假證明", kb_ids=[hr])
+        if e["type"] == "token"
+    ]
+    assert "".join(tokens) == NOT_FOUND_MESSAGES["zh"]
 
 
 def test_followup_question_is_condensed(client, services, tmp_path):

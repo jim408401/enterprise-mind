@@ -1,4 +1,4 @@
-"""執行評測工作：由背景 worker 呼叫，進度寫回資料庫給前端顯示。"""
+"""Run evaluation jobs in the background worker; progress is written to the database for the UI."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def _config(services: Services) -> dict:
 
 
 def _summary(report: dict) -> dict:
-    """列表上顯示的重點數字。"""
+    """Headline numbers shown in the run list."""
     out: dict = {}
     ret = report.get("retrieval")
     if ret:
@@ -54,7 +54,7 @@ def _summary(report: dict) -> dict:
             ch["strategies"],
             key=lambda st: best_mode(st["retrieval"]["modes"])["mrr@10"],
         )
-        out["best_chunking"] = best["label"]
+        out["best_chunking"] = best["strategy"]
     ans = report.get("answers")
     if ans:
         s = ans["summary"]
@@ -75,7 +75,7 @@ def run_job(run_id: str, services: Services) -> None:
     def progress(msg: str) -> None:
         _update(services, run_id, progress=msg)
 
-    _update(services, run_id, status="running", progress="準備中", error=None)
+    _update(services, run_id, status="running", progress="Preparing", error=None)
     eval_dir = services.settings.eval_dir
     try:
         if kind == "generate":
@@ -88,7 +88,9 @@ def run_job(run_id: str, services: Services) -> None:
                 on_progress=progress,
             )
             if not items:
-                raise ValueError("沒有產生任何題目，請確認文件內容或換一個模型")
+                raise ValueError(
+                    "No questions were generated; check the documents or try another model"
+                )
             existing: list[TestItem] = []
             if opts.get("append") and testset_path(eval_dir, name).exists():
                 existing = load_testset(eval_dir, name)
@@ -97,7 +99,7 @@ def run_job(run_id: str, services: Services) -> None:
         else:
             items = load_testset(eval_dir, name)
             if not items:
-                raise ValueError("評測集是空的")
+                raise ValueError("The test set is empty")
             if not kb_ids:
                 kb_ids = sorted({i.kb_id for i in items if i.kb_id})
             scope = kb_ids or None
@@ -115,7 +117,7 @@ def run_job(run_id: str, services: Services) -> None:
                 )
             if opts.get("chunking"):
                 if not kb_ids:
-                    raise ValueError("比較 Chunking 策略需要指定知識庫")
+                    raise ValueError("Comparing chunking strategies requires a knowledge base")
                 report["chunking"] = compare_chunking(
                     services,
                     items,
@@ -142,7 +144,7 @@ def run_job(run_id: str, services: Services) -> None:
             finished_at=datetime.now(UTC),
         )
     except Exception as exc:
-        log.exception("評測工作失敗")
+        log.exception("Evaluation run failed")
         _update(
             services,
             run_id,
@@ -154,7 +156,7 @@ def run_job(run_id: str, services: Services) -> None:
 
 
 def recover_interrupted_runs(services: Services) -> list[str]:
-    """worker 被中斷時，執行到一半的評測改回 queued 重新排入。"""
+    """Re-queue runs that were interrupted when the worker stopped."""
     from sqlalchemy import select
 
     with session_scope(services.settings.db_path) as s:

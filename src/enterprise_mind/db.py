@@ -1,4 +1,4 @@
-"""SQLAlchemy 資料模型：知識庫與文件（含處理狀態）。"""
+"""SQLAlchemy models: knowledge bases, documents, conversations and evaluation runs."""
 
 from __future__ import annotations
 
@@ -47,13 +47,13 @@ class Base(DeclarativeBase):
 
 
 class DocumentStatus(enum.StrEnum):
-    QUEUED = "queued"  # 已上傳，等待處理
-    PARSING = "parsing"  # 解析中
-    OCR = "ocr"  # 掃描頁／圖片 OCR 中
-    DESCRIBING = "describing"  # 文件內的圖片／圖表交給 VLM 產生描述中
-    EMBEDDING = "embedding"  # 產生向量中
-    READY = "ready"  # 完成
-    FAILED = "failed"  # 失敗
+    QUEUED = "queued"  # uploaded, waiting
+    PARSING = "parsing"  # parsing
+    OCR = "ocr"  # OCR on scanned pages / images
+    DESCRIBING = "describing"  # VLM describing embedded pictures / charts
+    EMBEDDING = "embedding"  # embedding
+    READY = "ready"  # done
+    FAILED = "failed"  # failed
 
 
 class KnowledgeBase(Base):
@@ -84,11 +84,13 @@ class Document(Base):
         Enum(DocumentStatus, native_enum=False, length=20), default=DocumentStatus.QUEUED
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    progress: Mapped[str | None] = mapped_column(String(100), nullable=True)  # 例如「第 3/12 頁」
+    progress: Mapped[str | None] = mapped_column(String(100), nullable=True)  # e.g. "page 3/12"
     num_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
     num_chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ocr_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
     uploaded_by: Mapped[str] = mapped_column(String(200), default="anonymous")
+    # Embedding model and chunking used for the current index; NULL = indexed before this existed
+    index_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now
@@ -101,8 +103,8 @@ class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
-    title: Mapped[str] = mapped_column(String(200), default="新對話")
-    kb_ids: Mapped[list[str]] = mapped_column(JSON, default=list)  # 空＝全部知識庫
+    title: Mapped[str] = mapped_column(String(200), default="New chat")
+    kb_ids: Mapped[list[str]] = mapped_column(JSON, default=list)  # empty = all knowledge bases
     created_by: Mapped[str] = mapped_column(String(200), default="anonymous")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -129,9 +131,9 @@ class Message(Base):
     cited: Mapped[list[int]] = mapped_column(JSON, default=list)
     found: Mapped[bool] = mapped_column(Boolean, default=True)
     standalone_query: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # assistant 訊息的產生狀態：generating（產生中）| done | error；NULL 視為 done
+    # assistant message state: generating | done | error; NULL means done
     status: Mapped[str | None] = mapped_column(String(20), nullable=True, default="done")
-    # 使用者回饋：1＝有幫助、0＝沒幫助、NULL＝未評；之後可當作評測資料
+    # user feedback: 1 helpful, 0 not helpful, NULL unrated; reusable for evaluation
     feedback: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
@@ -139,7 +141,7 @@ class Message(Base):
 
 
 class EvalRun(Base):
-    """評測工作（出題或評測），在背景 worker 執行。"""
+    """Evaluation job (question generation or evaluation), run by the background worker."""
 
     __tablename__ = "eval_runs"
 
@@ -151,7 +153,9 @@ class EvalRun(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
     progress: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 主要數字，列表用
+    summary: Mapped[dict | None] = mapped_column(
+        JSON, nullable=True
+    )  # headline numbers for listings
     created_by: Mapped[str] = mapped_column(String(200), default="anonymous")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -164,7 +168,7 @@ def get_engine(db_path: Path) -> Engine:
     )
 
     @event.listens_for(engine, "connect")
-    def _sqlite_pragmas(dbapi_conn, _record):  # pragma: no cover - 連線設定
+    def _sqlite_pragmas(dbapi_conn, _record):  # pragma: no cover - connection setup
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA journal_mode=WAL")
         cur.execute("PRAGMA foreign_keys=ON")
@@ -176,7 +180,7 @@ def get_engine(db_path: Path) -> Engine:
 
 
 def _add_missing_columns(engine: Engine) -> None:
-    """簡易遷移：舊資料庫缺少的新欄位（皆可為 NULL）直接 ALTER TABLE 補上。"""
+    """Lightweight migration: add new nullable columns missing from older databases."""
     from sqlalchemy import inspect, text
 
     insp = inspect(engine)

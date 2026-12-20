@@ -197,6 +197,6 @@ def test_recover_interrupted_documents(client, services, settings, tmp_path):
     doc_id = res["document"]["id"]
     with session_scope(settings.db_path) as s:
         d = s.get(Document, doc_id)
-        d.status, d.progress = DocumentStatus.DESCRIBING, "3/12 張"
+        d.status, d.progress = DocumentStatus.DESCRIBING, "3/12 pictures"
     assert recover_interrupted(services) == [doc_id]
     assert client.get(f"/documents/{doc_id}").json()["status"] == "queued"

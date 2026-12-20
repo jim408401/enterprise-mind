@@ -1,8 +1,8 @@
-"""BM25 風格的稀疏向量（jieba 中文斷詞）。
+"""BM25-style sparse vectors (jieba tokenisation, works for CJK and Latin text).
 
-文件端：詞頻經 BM25 飽和函數（k1、b）計算權重；查詢端：每個詞權重 1。
-IDF 由 Qdrant 的 sparse 向量 IDF modifier 在伺服器端計算，
-因此「查詢稀疏向量 · 文件稀疏向量」就等於 BM25 分數，且新增／刪除文件不需重建索引。
+Documents: term frequency through the BM25 saturation function (k1, b). Queries: weight 1
+per term. Qdrant's sparse IDF modifier computes IDF server-side, so query · document equals
+the BM25 score, and adding or removing documents needs no re-indexing.
 """
 
 from __future__ import annotations
@@ -18,9 +18,9 @@ from qdrant_client import models
 
 _K1 = 1.2
 _B = 0.75
-_AVG_DOC_LEN = 256.0  # 以 800 字 chunk 斷詞後的大約詞數
+_AVG_DOC_LEN = 256.0  # approximate token count of an 800-character chunk
 
-# 常見無意義詞（斷詞前已轉簡體，這裡只需簡體＋英文）
+# Stop words (text is converted to Simplified Chinese before tokenising)
 STOPWORDS = frozenset(
     [
         "的",
@@ -132,10 +132,11 @@ def _t2s():
 
 
 def tokenize(text: str) -> list[str]:
-    """jieba 搜尋模式斷詞（長詞再切短詞，提升召回），轉小寫、去標點與停用詞。
+    """Tokenise with jieba search mode (long words also split into shorter ones for recall),
+    lower-case, and drop punctuation and stop words.
 
-    jieba 詞典以簡體為主，先把繁體轉成簡體斷詞效果好很多；
-    文件與查詢走同一套轉換，比對結果不受影響。
+    jieba's dictionary is Simplified Chinese, so Traditional text is converted first;
+    documents and queries go through the same conversion.
     """
     text = _t2s().convert(unicodedata.normalize("NFKC", text).lower())
     tokens = []
@@ -148,7 +149,7 @@ def tokenize(text: str) -> list[str]:
 
 
 def token_index(token: str) -> int:
-    # 穩定雜湊（不受 PYTHONHASHSEED 影響），32 位元空間碰撞機率可忽略
+    # stable hash (independent of PYTHONHASHSEED); collisions in 32 bits are negligible
     return zlib.crc32(token.encode("utf-8")) & 0x7FFFFFFF
 
 

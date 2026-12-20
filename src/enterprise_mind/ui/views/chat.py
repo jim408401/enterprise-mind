@@ -4,6 +4,7 @@ import streamlit as st
 
 from enterprise_mind.ui import api
 from enterprise_mind.ui.common import badge_citations, current_user, day_group, render_sources
+from enterprise_mind.ui.i18n import t
 
 
 def load_conversation(conv_id: str) -> None:
@@ -20,21 +21,21 @@ def new_conversation() -> None:
     st.query_params.pop("c", None)
 
 
-# 網址帶著對話 id（?c=...），重新整理瀏覽器也能回到同一個對話
+# The URL carries the conversation id (?c=...), so a browser reload reopens it
 if "conversation_id" not in st.session_state and (c := st.query_params.get("c")):
     st.session_state["conversation_id"] = c
 
-# 對話內容以後端為準：切換頁面再回來時重新載入（包含背景仍在產生的回答）
+# The backend is the source of truth: reload on every visit (including answers still generating)
 if conv_id := st.session_state.get("conversation_id"):
     try:
         load_conversation(conv_id)
     except api.ApiError:
         new_conversation()
 
-# ---------- 側欄：對話紀錄 ----------
+# ---------- Sidebar: chat history ----------
 with st.sidebar:
     st.button(
-        "新對話",
+        t("New chat"),
         icon=":material/add:",
         type="primary",
         width="stretch",
@@ -53,7 +54,7 @@ with st.sidebar:
         active = c["id"] == st.session_state.get("conversation_id")
         left, right = st.columns([6, 1], vertical_alignment="center", gap="small")
         if left.button(
-            c["title"],
+            t("New chat") if c["title"] in ("New chat", "新對話") else c["title"],
             key=f"conv_{c['id']}",
             width="stretch",
             type="secondary" if active else "tertiary",
@@ -62,14 +63,18 @@ with st.sidebar:
             load_conversation(c["id"])
             st.rerun()
         if right.button(
-            "", key=f"del_{c['id']}", icon=":material/delete:", type="tertiary", help="刪除對話"
+            "",
+            key=f"del_{c['id']}",
+            icon=":material/delete:",
+            type="tertiary",
+            help=t("Delete chat"),
         ):
             api.delete(f"/conversations/{c['id']}")
             if active:
                 new_conversation()
             st.rerun()
 
-# ---------- 知識庫範圍 ----------
+# ---------- Knowledge-base scope ----------
 try:
     kbs = api.list_kbs()
 except api.ApiError as exc:
@@ -77,11 +82,14 @@ except api.ApiError as exc:
     st.stop()
 
 if not kbs or not any(k["document_count"] for k in kbs):
-    st.title("知識問答")
-    st.info("知識庫裡還沒有文件。先上傳幾份文件，就可以開始提問。", icon=":material/info:")
+    st.title(t("Chat"))
+    st.info(
+        t("No documents yet. Upload a few documents to start asking questions."),
+        icon=":material/info:",
+    )
     st.page_link(
         str(Path(__file__).parent / "upload.py"),
-        label="前往上傳文件",
+        label=t("Go to Upload"),
         icon=":material/upload_file:",
     )
     st.stop()
@@ -91,10 +99,10 @@ messages: list[dict] = st.session_state.setdefault("messages", [])
 generating = bool(messages) and messages[-1].get("status") == "generating"
 
 head, scope = st.columns([1, 2], vertical_alignment="bottom")
-head.title("知識問答")
+head.title(t("Chat"))
 with scope:
     selected = st.pills(
-        "查詢範圍（不選＝全部知識庫）",
+        t("Search in (none selected = all knowledge bases)"),
         options=list(kb_names),
         format_func=lambda i: kb_names[i],
         selection_mode="multi",
@@ -104,12 +112,15 @@ with scope:
 st.session_state["chat_kbs"] = selected
 
 
-# ---------- 對話內容 ----------
+# ---------- Messages ----------
 def send_feedback(msg_id: str) -> None:
     value = st.session_state.get(f"fb_{msg_id}")
     try:
         api.put(f"/messages/{msg_id}/feedback", {"rating": value})
-        st.toast("謝謝回饋！" if value is not None else "已取消回饋", icon=":material/check:")
+        st.toast(
+            t("Thanks for the feedback!") if value is not None else t("Feedback cleared"),
+            icon=":material/check:",
+        )
     except api.ApiError as exc:
         st.toast(str(exc), icon=":material/error:")
 
@@ -122,10 +133,11 @@ def render_assistant(m: dict, question: str | None) -> None:
         st.markdown(badge_citations(m["content"]))
         q = m.get("standalone_query")
         if q and question and q != question:
-            st.caption(f":material/search: 以「{q}」搜尋")
+            st.caption(":material/search: " + t('Searched for "{q}"', q=q))
         if m.get("found") is False:
             st.caption(
-                ":material/lightbulb: 可以試著換個說法、補充關鍵字，或把查詢範圍改成全部知識庫。"
+                ":material/lightbulb: "
+                + t("Try rephrasing, adding keywords, or searching all knowledge bases.")
             )
         render_sources(m.get("sources") or [], m.get("cited") or [], key=m.get("id", "new"))
         if m.get("id"):
@@ -139,7 +151,7 @@ def render_assistant(m: dict, question: str | None) -> None:
 
 
 def suggestions() -> list[str]:
-    """沒有對話時，用最近完成的文件產生幾個建議問題。"""
+    """Suggested questions from recently processed documents, shown on an empty chat."""
     out: list[str] = []
     for k in kbs:
         if not k["document_count"]:
@@ -149,7 +161,9 @@ def suggestions() -> list[str]:
         except api.ApiError:
             continue
         for d in docs[:2]:
-            out.append(f"「{Path(d['filename']).stem[:24]}」的重點是什麼？")
+            out.append(
+                t('What are the key points of "{name}"?', name=Path(d["filename"]).stem[:24])
+            )
         if len(out) >= 3:
             break
     return out[:3]
@@ -158,11 +172,17 @@ def suggestions() -> list[str]:
 pending: str | None = None
 if not messages:
     st.space("large")
-    st.markdown("#### 想查什麼？")
+    st.markdown(f"#### {t('What would you like to know?')}")
     total = sum(k["document_count"] for k in kbs)
-    st.caption(f"目前可以從 {len(kbs)} 個知識庫、{total} 份文件中搜尋，回答會附上出處。")
+    st.caption(
+        t(
+            "Searching {kbs} knowledge bases and {docs} documents. Answers cite their sources.",
+            kbs=len(kbs),
+            docs=total,
+        )
+    )
     picked = st.pills(
-        "建議問題",
+        t("Suggested questions"),
         suggestions(),
         label_visibility="collapsed",
         key="suggest",
@@ -183,7 +203,8 @@ else:
 
 @st.fragment(run_every=1)
 def follow_generating(conv_id: str) -> None:
-    """回答在背景產生中（例如切換頁面回來）：每秒更新，完成後整頁重畫。"""
+    """An answer is generating in the background (e.g. after switching pages): refresh every
+    second, then redraw the page when it finishes."""
     try:
         msgs = api.get(f"/conversations/{conv_id}")["messages"]
     except api.ApiError as exc:
@@ -196,13 +217,13 @@ def follow_generating(conv_id: str) -> None:
         if last["content"]:
             st.markdown(badge_citations(last["content"]) + " ▌")
         else:
-            st.caption(":material/hourglass_top: 檢索與思考中…")
+            st.caption(":material/hourglass_top: " + t("Searching and thinking…"))
 
 
 if generating:
     follow_generating(st.session_state["conversation_id"])
 
-question = st.chat_input("輸入問題，例如：病假超過三天要附什麼證明？", disabled=generating)
+question = st.chat_input(t("Ask a question about your documents"), disabled=generating)
 question = question or pending
 if question:
     with st.chat_message("user"):
@@ -231,8 +252,8 @@ if question:
 
     with st.chat_message("assistant"):
         stream = tokens()
-        with st.spinner("檢索中…"):
-            first = next(stream, None)  # 等到第一段文字出現再開始顯示
+        with st.spinner(t("Searching…")):
+            first = next(stream, None)  # wait for the first token before rendering
 
         def chained():
             if first is not None:
@@ -244,5 +265,5 @@ if question:
         if state["error"]:
             st.error(state["error"])
             st.stop()
-    # 完成後重畫：引用徽章、來源、回饋按鈕與側欄對話紀錄都以後端資料為準
+    # redraw from the backend: citation badges, sources, feedback and the sidebar history
     st.rerun()

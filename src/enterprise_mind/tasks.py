@@ -1,6 +1,6 @@
-"""Huey 背景任務（SQLite 佇列，不需額外服務）。
+"""Huey background tasks (SQLite queue, no extra service needed).
 
-啟動 worker：uv run huey_consumer enterprise_mind.tasks.huey -w 1
+Start a worker with: uv run enterprise-mind worker
 """
 
 from __future__ import annotations

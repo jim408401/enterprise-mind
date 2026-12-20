@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import streamlit as st
 
 from . import api
+from .i18n import t
 
 
 def current_user() -> str:
@@ -20,19 +21,19 @@ def fmt_time(iso: str) -> str:
 
 
 def day_group(iso: str) -> str:
-    """對話紀錄分組：今天／昨天／過去 7 天／更早。"""
+    """Group chat history: today / yesterday / previous 7 days / older."""
     try:
         d = datetime.fromisoformat(iso).astimezone().date()
     except (TypeError, ValueError):
-        return "更早"
+        return t("Older")
     today = datetime.now().astimezone().date()
     if d == today:
-        return "今天"
+        return t("Today")
     if d == today - timedelta(days=1):
-        return "昨天"
+        return t("Yesterday")
     if d > today - timedelta(days=7):
-        return "過去 7 天"
-    return "更早"
+        return t("Previous 7 days")
+    return t("Older")
 
 
 def fmt_size(n: int) -> str:
@@ -43,8 +44,21 @@ def fmt_size(n: int) -> str:
     return f"{n:.1f} TB"
 
 
-def kb_selector(label: str = "知識庫", key: str = "kb", *, label_visibility: str = "visible"):
-    """知識庫下拉選單；記住上次選擇。沒有知識庫時回傳 None。"""
+def location(item: dict) -> str:
+    """Localized "p. 3–4, Section" / "sheet X" for a source or chunk."""
+    parts = []
+    if item.get("sheet"):
+        parts.append(t("sheet {name}", name=item["sheet"]))
+    elif item.get("page_start"):
+        ps, pe = item["page_start"], item.get("page_end")
+        parts.append(t("p. {a}", a=ps) if not pe or pe == ps else t("pp. {a}–{b}", a=ps, b=pe))
+    if item.get("section") and not item.get("sheet"):
+        parts.append(item["section"])
+    return " · ".join(parts)
+
+
+def kb_selector(label: str | None = None, key: str = "kb", *, label_visibility: str = "visible"):
+    """Knowledge-base dropdown that remembers the last choice. None when there are none."""
     try:
         kbs = api.list_kbs()
     except api.ApiError as exc:
@@ -56,10 +70,12 @@ def kb_selector(label: str = "知識庫", key: str = "kb", *, label_visibility: 
     ids = list(by_id)
     remembered = st.session_state.get("selected_kb_id")
     kb_id = st.selectbox(
-        label,
+        label or t("Knowledge base"),
         ids,
         index=ids.index(remembered) if remembered in ids else 0,
-        format_func=lambda i: f"{by_id[i]['name']}（{by_id[i]['document_count']} 份文件）",
+        format_func=lambda i: t(
+            "{name} ({n} documents)", name=by_id[i]["name"], n=by_id[i]["document_count"]
+        ),
         key=key,
         label_visibility=label_visibility,
     )
@@ -68,13 +84,13 @@ def kb_selector(label: str = "知識庫", key: str = "kb", *, label_visibility: 
 
 
 def badge_citations(text: str) -> str:
-    """把回答中的 [1]、[2] 換成小徽章，比較容易對照下方來源。"""
+    """Render [1], [2] in answers as small badges that match the source list."""
     return re.sub(r"\[(\d{1,2})\]", r" :blue-badge[\1]", text)
 
 
 def _snippet(text: str, limit: int = 500) -> str:
     text = text if len(text) <= limit else text[:limit] + "…"
-    # 片段裡的 Markdown 標題改成粗體，避免在來源區塊裡變成大標題
+    # demote Markdown headings to bold so they do not become large titles
     return re.sub(r"(?m)^#{1,6}\s+(.+)$", r"**\1**", text)
 
 
@@ -84,12 +100,16 @@ def render_sources(sources: list[dict], cited: list[int], key: str) -> None:
     cited_set = set(cited)
     used = [s for s in sources if s["n"] in cited_set]
     others = [s for s in sources if s["n"] not in cited_set]
-    title = f"引用來源（{len(used)}）" if used else f"檢索到的資料（{len(sources)}）"
+    title = (
+        t("Sources ({n})", n=len(used)) if used else t("Retrieved passages ({n})", n=len(sources))
+    )
     with st.expander(title, icon=":material/menu_book:"):
         for s in used or others:
             _source_item(s)
         show_more = (
-            used and others and st.toggle(f"顯示其他 {len(others)} 筆檢索結果", key=f"more_{key}")
+            used
+            and others
+            and st.toggle(t("Show {n} more results", n=len(others)), key=f"more_{key}")
         )
         for s in others if show_more else []:
             _source_item(s, muted=True)
@@ -97,9 +117,9 @@ def render_sources(sources: list[dict], cited: list[int], key: str) -> None:
 
 def _source_item(s: dict, muted: bool = False) -> None:
     score = s.get("rerank_score")
-    score_txt = f" · 相關度 {score:.2f}" if score is not None else ""
+    score_txt = " · " + t("relevance {score}", score=f"{score:.2f}") if score is not None else ""
     head = f":blue-badge[{s['n']}] **{s['filename']}**"
-    loc = s.get("location") or ""
+    loc = location(s)
     st.markdown(
         f"{head}　:gray[{loc}{score_txt}]" if not muted else f":gray[{head} {loc}{score_txt}]"
     )

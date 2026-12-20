@@ -1,8 +1,15 @@
-"""圖片轉文字：Ollama VLM（gemma4:e4b）為主，macOS Vision（ocrmac）為備案。"""
+"""Image to text.
+
+- VlmOcr: the vision model in Ollama; also describes charts and pictures
+- MacVisionOcr: Apple Vision (macOS only, via ocrmac)
+- RapidOcr: RapidOCR on ONNX Runtime; runs on every OS, models ship with the package
+"""
 
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 from typing import Protocol
 
 from PIL import Image
@@ -12,18 +19,19 @@ from ..ollama import OllamaClient, OllamaError
 
 log = logging.getLogger(__name__)
 
-OCR_PROMPT = """你是專業的文件 OCR 引擎。請把這張圖片中的所有文字完整、逐字轉錄成 Markdown：
-- 保留原本的標題層級（# / ## / ###）、段落與條列
-- 表格一律轉成 Markdown 表格，保留每一欄與每一列
-- 保留原文語言，不要翻譯，不要摘要，不要補字
-- 若圖片中有圖表或示意圖，在最後另起一行，以「[圖表說明]」開頭，描述圖表類型、軸、重點數據與趨勢
-- 只輸出轉錄內容，不要加上任何說明或前言"""
+OCR_PROMPT = """You are a document OCR engine. Transcribe all text in this image to Markdown, word for word:
+- Keep heading levels (# / ## / ###), paragraphs and lists
+- Convert tables to Markdown tables, keeping every row and column
+- Keep the original language. Do not translate, summarize or add words
+- If the image contains a chart or diagram, add a final line starting with "[Figure]" that describes its type, axes, key numbers and trends
+- Output only the transcription, with no preface"""
 
-FIGURE_PROMPT = """請用繁體中文描述這張圖片，供企業知識庫檢索使用：
-- 先說明這是什麼（例如：長條圖、流程圖、架構圖、照片、截圖）
-- 列出圖中所有可辨識的文字、標籤與數據
-- 若是圖表，說明軸、單位、重點數值與趨勢；若是流程圖，依序說明步驟
-- 只輸出描述內容，不要加上前言"""
+FIGURE_PROMPT = """Describe this image so it can be found by search in a company knowledge base.
+Write in the same language as the text in the image; if there is no text, write in English.
+- First say what it is (bar chart, flowchart, architecture diagram, photo, screenshot...)
+- List every readable text, label and number
+- For charts, explain axes, units, key values and trends; for flowcharts, list the steps in order
+- Output only the description, with no preface"""
 
 
 class OcrEngine(Protocol):
@@ -47,35 +55,79 @@ class VlmOcr:
         return self.client.chat_with_image(FIGURE_PROMPT, image)
 
 
+def _lines_from_boxes(items: list[tuple[str, float, float]]) -> str:
+    """Join recognised text top-to-bottom, left-to-right; items are (text, top, left)."""
+    items.sort(key=lambda r: (round(r[1] / 12), r[2]))
+    return "\n".join(t for t, _, _ in items if t.strip())
+
+
 class MacVisionOcr:
-    """macOS 內建 Vision 框架。只做文字辨識，無法描述圖表。"""
+    """Apple Vision framework. Text only: it cannot describe charts."""
 
     def __init__(self, languages: list[str] | None = None):
         try:
             from ocrmac import ocrmac  # type: ignore[import-not-found]
-        except ImportError as exc:  # 非 macOS 或未安裝
-            raise OcrUnavailable("ocrmac 只能在 macOS 上使用") from exc
+        except ImportError as exc:
+            raise OcrUnavailable("ocrmac only works on macOS") from exc
         self._ocrmac = ocrmac
-        self.languages = languages or ["zh-Hant", "zh-Hans", "en-US"]
+        self.languages = languages or ["zh-Hant", "zh-Hans", "en-US", "ja-JP", "ko-KR"]
 
     def ocr(self, image: Image.Image) -> str:
         results = self._ocrmac.OCR(
             image, recognition_level="accurate", language_preference=self.languages
         ).recognize()
-        # results: [(text, confidence, bbox)]，bbox 原點在左下；依 y 由上而下、x 由左而右排序
-        results.sort(key=lambda r: (-round(r[2][1] + r[2][3], 2), r[2][0]))
-        return "\n".join(r[0] for r in results)
+        # bbox is (x, y, w, h) with the origin at the bottom left
+        return _lines_from_boxes([(t, -(b[1] + b[3]) * 1000, b[0]) for t, _c, b in results])
+
+    def describe(self, image: Image.Image) -> str:
+        return ""
+
+
+class RapidOcr:
+    """Cross-platform OCR (Chinese and English models bundled). Text only."""
+
+    _engine = None
+    _lock = threading.Lock()
+
+    def __init__(self):
+        try:
+            import rapidocr  # noqa: F401
+        except ImportError as exc:
+            raise OcrUnavailable("rapidocr is not installed") from exc
+
+    @classmethod
+    def _get(cls):
+        with cls._lock:
+            if cls._engine is None:
+                from rapidocr import RapidOCR
+
+                logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+                cls._engine = RapidOCR()
+            return cls._engine
+
+    def ocr(self, image: Image.Image) -> str:
+        import numpy as np
+
+        result = self._get()(np.array(image.convert("RGB")))
+        if not result.txts:
+            return ""
+        items = []
+        for text, box in zip(result.txts, result.boxes, strict=False):
+            top = float(min(p[1] for p in box))
+            left = float(min(p[0] for p in box))
+            items.append((text, top, left))
+        return _lines_from_boxes(items)
 
     def describe(self, image: Image.Image) -> str:
         return ""
 
 
 class FallbackOcr:
-    """依序嘗試多個引擎，第一個成功且有輸出的結果勝出。"""
+    """Try engines in order; the first non-empty result wins."""
 
     def __init__(self, engines: list[OcrEngine]):
         if not engines:
-            raise OcrUnavailable("沒有可用的 OCR 引擎")
+            raise OcrUnavailable("No OCR engine available")
         self.engines = engines
 
     def _run(self, method: str, image: Image.Image) -> str:
@@ -83,14 +135,14 @@ class FallbackOcr:
         for engine in self.engines:
             try:
                 text = getattr(engine, method)(image)
-            except (OllamaError, OcrUnavailable, OSError) as exc:
-                log.warning("%s.%s 失敗：%s", type(engine).__name__, method, exc)
+            except (OllamaError, OcrUnavailable, OSError, RuntimeError) as exc:
+                log.warning("%s.%s failed: %s", type(engine).__name__, method, exc)
                 errors.append(f"{type(engine).__name__}: {exc}")
                 continue
             if text.strip():
                 return text
         if errors and method == "ocr":
-            raise OcrUnavailable("；".join(errors))
+            raise OcrUnavailable("; ".join(errors))
         return ""
 
     def ocr(self, image: Image.Image) -> str:
@@ -100,14 +152,27 @@ class FallbackOcr:
         return self._run("describe", image)
 
 
-def build_ocr_engine(settings: Settings, client: OllamaClient) -> OcrEngine:
-    engines: list[OcrEngine] = []
-    if settings.ocr_engine in ("vlm", "auto"):
-        engines.append(VlmOcr(client))
-    if settings.ocr_engine in ("ocrmac", "auto"):
+def builtin_engine() -> OcrEngine:
+    """The best non-LLM engine for this OS."""
+    if sys.platform == "darwin":
         try:
-            engines.append(MacVisionOcr())
+            return MacVisionOcr()
         except OcrUnavailable:
-            if settings.ocr_engine == "ocrmac":
-                raise
+            pass
+    return RapidOcr()
+
+
+def build_ocr_engine(settings: Settings, client: OllamaClient) -> OcrEngine:
+    mode = settings.ocr_engine
+    if mode == "vlm":
+        return FallbackOcr([VlmOcr(client)])
+    if mode == "ocrmac":
+        return FallbackOcr([MacVisionOcr()])
+    if mode == "rapidocr":
+        return FallbackOcr([RapidOcr()])
+    engines: list[OcrEngine] = [VlmOcr(client)]
+    try:
+        engines.append(builtin_engine())
+    except OcrUnavailable as exc:
+        log.warning("No built-in OCR engine: %s", exc)
     return FallbackOcr(engines)

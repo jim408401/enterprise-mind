@@ -1,4 +1,5 @@
-"""問答管線：改寫問題 → 混合檢索（dense＋BM25，RRF）→ Rerank → 帶引用的回答。"""
+"""Question answering: condense follow-ups -> hybrid search (dense + BM25, RRF) -> rerank ->
+answer with citations. Answers are written in the language of the question."""
 
 from __future__ import annotations
 
@@ -12,35 +13,61 @@ from .sparse import query_sparse
 
 log = logging.getLogger(__name__)
 
-NOT_FOUND = "抱歉，我在知識庫中找不到能回答這個問題的資料。"
+# The model writes this exact marker when the sources cannot answer the question;
+# it is replaced with a message in the user's language and never shown as-is.
+NO_ANSWER = "[NO_ANSWER]"
 
-SYSTEM_PROMPT = f"""你是企業內部知識庫助理，負責根據公司文件回答同仁的問題。
+NOT_FOUND_MESSAGES = {
+    "zh": "抱歉，我在知識庫中找不到能回答這個問題的資料。",
+    "ja": "申し訳ありませんが、ナレッジベースにこの質問に答える情報が見つかりませんでした。",
+    "ko": "죄송합니다. 지식 베이스에서 이 질문에 답할 수 있는 정보를 찾지 못했습니다.",
+    "en": "Sorry, I couldn't find anything in the knowledge base that answers this question.",
+}
+NOT_FOUND = NOT_FOUND_MESSAGES["en"]
 
-規則：
-1. 只能根據「參考資料」回答，不可以用你自己的知識補充、推測或編造。
-2. 每一句引用到參考資料的陳述，都要在句尾標註來源編號，例如「特休需提前三天申請 [1]。」；同時引用多個來源寫成 [1][3]。
-3. 如果參考資料無法回答問題，只回覆這一句：「{NOT_FOUND}」
-4. 參考資料只能部分回答時，先回答能確定的部分，再說明哪些資訊在知識庫中找不到。
-5. 一律使用繁體中文，回答精簡、條理清楚；需要時可用條列或 Markdown 表格整理。
-6. 不要在回答中重複列出參考資料清單，系統會另外顯示來源。"""
+SYSTEM_PROMPT = f"""You are an assistant for a company's internal knowledge base. Answer questions using the company's documents.
 
-CONDENSE_PROMPT = """以下是使用者與知識庫助理的對話紀錄，以及使用者的最新問題。
-請把最新問題改寫成一個「不需要看對話紀錄也能理解」的完整問題，用於搜尋文件。
-- 補上代名詞（它、這個、那邊）實際指的對象，以及先前提到的主題、條件
-- 如果最新問題本身已經完整，就原樣輸出
-- 不要回答問題，只輸出改寫後的問題，不要加任何說明
+Rules:
+1. Use only the "Sources" provided. Never add facts from your own knowledge, guess or make things up.
+2. End every statement that uses a source with its number, e.g. "Leave must be requested three days ahead [1]." Use [1][3] for several sources.
+3. If the sources cannot answer the question, reply with exactly {NO_ANSWER} and nothing else.
+4. If the sources answer only part of the question, answer that part and say what the knowledge base does not cover.
+5. Always reply in the same language as the user's question, even when the sources are in another language. Use the same script (for example Traditional or Simplified Chinese) as the question.
+6. Be concise and well organised; use lists or Markdown tables when helpful.
+7. Do not list the sources at the end; the system shows them separately."""
 
-對話紀錄：
+CONDENSE_PROMPT = """Below is a conversation between a user and a knowledge base assistant, followed by the user's latest question.
+Rewrite the latest question as a standalone question that can be understood without the conversation, for searching documents.
+- Replace pronouns and references (it, this, that one) with what they refer to, and include earlier topics and conditions
+- If the latest question is already standalone, output it unchanged
+- Keep the language of the latest question
+- Do not answer it. Output only the rewritten question, with no explanation
+
+Conversation:
 {history}
 
-最新問題：{question}
+Latest question: {question}
 
-改寫後的問題："""
+Standalone question:"""
+
+
+def detect_language(text: str) -> str:
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "ko"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    return "en"
+
+
+def not_found_message(question: str) -> str:
+    return NOT_FOUND_MESSAGES[detect_language(question)]
 
 
 @dataclass
 class Source:
-    n: int  # 回答中的引用編號 [n]
+    n: int  # citation number [n] in the answer
     document_id: str
     kb_id: str
     filename: str
@@ -56,20 +83,20 @@ class Source:
     def location(self) -> str:
         parts = []
         if self.sheet:
-            parts.append(f"工作表「{self.sheet}」")
+            parts.append(f"sheet {self.sheet}")
         elif self.page_start:
             if self.page_end and self.page_end != self.page_start:
-                parts.append(f"第 {self.page_start}–{self.page_end} 頁")
+                parts.append(f"p. {self.page_start}–{self.page_end}")
             else:
-                parts.append(f"第 {self.page_start} 頁")
+                parts.append(f"p. {self.page_start}")
         if self.section and not self.sheet:
             parts.append(self.section)
-        return "，".join(parts)
+        return ", ".join(parts)
 
     @property
     def label(self) -> str:
         loc = self.location
-        return f"{self.filename}（{loc}）" if loc else self.filename
+        return f"{self.filename} ({loc})" if loc else self.filename
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -104,7 +131,12 @@ def extract_citations(answer: str, n_sources: int) -> list[int]:
 
 
 def is_not_found(answer: str) -> bool:
-    return NOT_FOUND[:12] in answer or answer.strip().startswith("抱歉，我在知識庫中找不到")
+    text = answer.strip()
+    return (
+        NO_ANSWER in text
+        or "NO_ANSWER" in text
+        or any(text.startswith(m[:12]) for m in NOT_FOUND_MESSAGES.values())
+    )
 
 
 class RagEngine:
@@ -112,22 +144,22 @@ class RagEngine:
         self.services = services
         self.settings = services.settings
 
-    # ---------- 檢索 ----------
+    # ---------- Retrieval ----------
 
     def condense_question(self, question: str, history: Sequence[ChatTurn]) -> str:
-        """多輪對話：把追問改寫成獨立問題再檢索。沒有歷史就不改寫。"""
+        """Rewrite a follow-up as a standalone question before searching."""
         if not history:
             return question
         lines = []
         for t in history[-self.settings.history_turns :]:
-            who = "使用者" if t.role == "user" else "助理"
+            who = "User" if t.role == "user" else "Assistant"
             content = t.content if len(t.content) <= 400 else t.content[:400] + "…"
-            lines.append(f"{who}：{content}")
+            lines.append(f"{who}: {content}")
         prompt = CONDENSE_PROMPT.format(history="\n".join(lines), question=question)
         try:
             rewritten = self.services.ollama.chat([{"role": "user", "content": prompt}]).strip()
-        except Exception as exc:  # noqa: BLE001 - 改寫失敗就用原問題
-            log.warning("問題改寫失敗，使用原問題：%s", exc)
+        except Exception as exc:  # noqa: BLE001 - fall back to the original question
+            log.warning("Could not rewrite the question: %s", exc)
             return question
         rewritten = rewritten.strip().strip("「」\"'").splitlines()[0].strip() if rewritten else ""
         return rewritten or question
@@ -174,20 +206,17 @@ class RagEngine:
             retrieval_score=float(hit.score),
         )
 
-    # ---------- 生成 ----------
+    # ---------- Generation ----------
 
     def build_messages(
         self, question: str, history: Sequence[ChatTurn], sources: Sequence[Source]
     ) -> list[dict]:
-        context = "\n\n".join(f"[{src.n}] 來源：{src.label}\n{src.text}" for src in sources)
+        context = "\n\n".join(f"[{src.n}] Source: {src.label}\n{src.text}" for src in sources)
         messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
         for t in history[-self.settings.history_turns :]:
             messages.append({"role": t.role, "content": t.content})
         messages.append(
-            {
-                "role": "user",
-                "content": f"參考資料：\n\n{context}\n\n---\n\n問題：{question}",
-            }
+            {"role": "user", "content": f"Sources:\n\n{context}\n\n---\n\nQuestion: {question}"}
         )
         return messages
 
@@ -195,39 +224,51 @@ class RagEngine:
         self, question: str, history: Sequence[ChatTurn] = (), kb_ids: Sequence[str] | None = None
     ) -> Answer:
         events = list(self.stream(question, history, kb_ids))
-        done = events[-1]
-        return done["answer"]
+        return events[-1]["answer"]
 
     def stream(
         self, question: str, history: Sequence[ChatTurn] = (), kb_ids: Sequence[str] | None = None
     ) -> Iterator[dict]:
-        """產出事件：query → sources → token… → done（含完整 Answer）。"""
+        """Events: query -> sources -> token... -> done (with the full Answer)."""
         query = self.condense_question(question, history)
         yield {"type": "query", "standalone_query": query}
 
         sources = self.retrieve(query, kb_ids)
         yield {"type": "sources", "sources": [s.to_dict() for s in sources]}
 
+        missing = not_found_message(question)
         if not sources:
-            yield {"type": "token", "text": NOT_FOUND}
+            yield {"type": "token", "text": missing}
             yield {
                 "type": "done",
-                "answer": Answer(NOT_FOUND, [], [], found=False, standalone_query=query),
+                "answer": Answer(missing, [], [], found=False, standalone_query=query),
             }
             return
 
         messages = self.build_messages(question, history, sources)
         parts: list[str] = []
+        held = ""  # text held back while it may still turn out to be the NO_ANSWER marker
         for piece in self.services.ollama.chat_stream(messages):
             parts.append(piece)
-            yield {"type": "token", "text": piece}
+            held += piece
+            if NO_ANSWER.startswith(held.lstrip()):
+                continue
+            yield {"type": "token", "text": held}
+            held = ""
 
         text = "".join(parts).strip()
-        found = bool(text) and not is_not_found(text)
-        cited = extract_citations(text, len(sources)) if found else []
+        if not text or is_not_found(text):
+            if held or not parts:
+                yield {"type": "token", "text": missing}
+            yield {
+                "type": "done",
+                "answer": Answer(missing, sources, [], found=False, standalone_query=query),
+            }
+            return
+        if held:
+            yield {"type": "token", "text": held}
+        cited = extract_citations(text, len(sources))
         yield {
             "type": "done",
-            "answer": Answer(
-                text or NOT_FOUND, sources, cited, found=found, standalone_query=query
-            ),
+            "answer": Answer(text, sources, cited, found=True, standalone_query=query),
         }

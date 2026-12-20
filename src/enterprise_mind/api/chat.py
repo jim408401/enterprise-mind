@@ -1,4 +1,4 @@
-"""問答 API：一般回應與串流（NDJSON）、對話紀錄。"""
+"""Chat API: plain and streaming (NDJSON) answers, conversation history."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from .schemas import (
 )
 
 log = logging.getLogger(__name__)
-router = APIRouter(tags=["問答"])
+router = APIRouter(tags=["chat"])
 
 Svc = Annotated[Services, Depends(get_services)]
 Cfg = Annotated[Settings, Depends(get_settings)]
@@ -43,7 +43,9 @@ def _title(question: str) -> str:
 
 
 def _prepare(req: ChatRequest, cfg: Settings) -> tuple[str, list[str], list[ChatTurn]]:
-    """建立或讀取對話、存入使用者訊息，回傳（對話 id、知識庫範圍、歷史）。"""
+    """Create or load a conversation and store the user message.
+
+    Returns (conversation id, knowledge-base scope, history)."""
     with session_scope(cfg.db_path) as db:
         if req.kb_ids:
             found = set(
@@ -52,13 +54,13 @@ def _prepare(req: ChatRequest, cfg: Settings) -> tuple[str, list[str], list[Chat
             missing = [k for k in req.kb_ids if k not in found]
             if missing:
                 raise HTTPException(
-                    status.HTTP_404_NOT_FOUND, f"找不到知識庫：{', '.join(missing)}"
+                    status.HTTP_404_NOT_FOUND, f"Knowledge base not found: {', '.join(missing)}"
                 )
 
         if req.conversation_id:
             conv = db.get(Conversation, req.conversation_id)
             if conv is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到對話")
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
             if req.kb_ids is not None:
                 conv.kb_ids = list(req.kb_ids)
         else:
@@ -68,14 +70,14 @@ def _prepare(req: ChatRequest, cfg: Settings) -> tuple[str, list[str], list[Chat
             db.add(conv)
             db.flush()
 
-        # 產生中或失敗的回答不放進歷史
+        # Answers still generating or failed are left out of the history
         history = [
             ChatTurn(m.role, m.content)
             for m in conv.messages
             if m.role == "user" or (m.status or "done") == "done"
         ]
         db.add(Message(conversation_id=conv.id, role="user", content=req.question))
-        conv.updated_at = conv.updated_at  # 觸發 onupdate
+        conv.updated_at = conv.updated_at  # trigger onupdate
         return conv.id, list(conv.kb_ids or []), history
 
 
@@ -93,7 +95,7 @@ def _save_answer(cfg: Settings, conversation_id: str, ans: Answer) -> str:
         db.add(msg)
         conv = db.get(Conversation, conversation_id)
         if conv is not None:
-            conv.title = conv.title  # 觸發 updated_at
+            conv.title = conv.title  # trigger updated_at
         db.flush()
         return msg.id
 
@@ -119,11 +121,12 @@ def chat(req: ChatRequest, svc: Svc, cfg: Cfg) -> ChatResponse:
 
 @router.post("/chat/stream")
 def chat_stream(req: ChatRequest, svc: Svc, cfg: Cfg) -> StreamingResponse:
-    """NDJSON 串流，每行一個事件：
-    meta → query → sources → token（多次）→ done；發生錯誤時送 error。
+    """NDJSON stream, one event per line:
+    meta → query → sources → token (repeated) → done; error on failure.
 
-    回答在背景執行緒產生，並且邊產生邊寫進資料庫。前端斷線（例如切換頁面）
-    不會中斷產生；回到頁面後用 GET /conversations/{id} 就能看到進度與最終結果。
+    The answer is generated in a background thread and written to the database as it
+    grows. A client disconnect (e.g. switching pages) does not stop it; GET
+    /conversations/{id} shows the progress and the final result.
     """
     conv_id, kb_ids, history = _prepare(req, cfg)
     msg_id = _create_placeholder(cfg, conv_id)
@@ -163,16 +166,16 @@ def _create_placeholder(cfg: Settings, conversation_id: str) -> str:
 def _update_message(cfg: Settings, msg_id: str, **fields) -> None:
     with session_scope(cfg.db_path) as db:
         msg = db.get(Message, msg_id)
-        if msg is None:  # 對話已被刪除
+        if msg is None:  # conversation was deleted
             return
         for k, v in fields.items():
             setattr(msg, k, v)
         conv = db.get(Conversation, msg.conversation_id)
         if conv is not None:
-            conv.title = conv.title  # 觸發 updated_at
+            conv.title = conv.title  # trigger updated_at
 
 
-_FLUSH_EVERY = 0.5  # 秒；產生中的內容寫回資料庫的間隔
+_FLUSH_EVERY = 0.5  # seconds between database writes while generating
 
 
 def _generate(
@@ -184,7 +187,8 @@ def _generate(
     kb_ids: list[str],
     events: queue.Queue,
 ) -> None:
-    """背景執行緒：產生回答、轉送事件給串流（若前端還在），並持續寫入資料庫。"""
+    """Background thread: generate the answer, forward events to the stream (if the client
+    is still connected) and keep the database up to date."""
     parts: list[str] = []
     last_flush = time.monotonic()
     try:
@@ -219,10 +223,13 @@ def _generate(
                     "cited": ans.cited,
                 }
             events.put(ev)
-    except Exception as exc:  # noqa: BLE001 - 背景執行緒，錯誤要寫進訊息讓前端看到
-        log.exception("問答失敗")
+    except Exception as exc:  # noqa: BLE001 - background thread: surface the error in the message
+        log.exception("Answer generation failed")
         _update_message(
-            cfg, msg_id, content="".join(parts) or f"⚠️ 產生回答時發生錯誤：{exc}", status="error"
+            cfg,
+            msg_id,
+            content="".join(parts) or f"⚠️ Error while generating the answer: {exc}",
+            status="error",
         )
         events.put({"type": "error", "message": str(exc)})
     finally:
@@ -231,7 +238,7 @@ def _generate(
 
 @router.post("/search", response_model=list[SourceOut])
 def search(body: SearchRequest, svc: Svc) -> list[SourceOut]:
-    """只做檢索（混合檢索＋Rerank），不生成回答；除錯與評測用。"""
+    """Retrieval only (hybrid search + rerank), no generation; for debugging and evaluation."""
     try:
         sources = RagEngine(svc).retrieve(body.query, body.kb_ids)
     except OllamaError as exc:
@@ -239,7 +246,7 @@ def search(body: SearchRequest, svc: Svc) -> list[SourceOut]:
     return [SourceOut(**s.to_dict()) for s in sources[: body.limit]]
 
 
-# ---------------- 對話紀錄 ----------------
+# ---------------- Conversations ----------------
 
 
 def _db(cfg: Cfg) -> Iterator[Session]:
@@ -262,7 +269,7 @@ def list_conversations(db: DB, user: str | None = None, limit: int = 50) -> list
 def get_conversation(conv_id: str, db: DB) -> Conversation:
     conv = db.get(Conversation, conv_id)
     if conv is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到對話")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
     return conv
 
 
@@ -270,14 +277,14 @@ def get_conversation(conv_id: str, db: DB) -> Conversation:
 def delete_conversation(conv_id: str, db: DB) -> None:
     conv = db.get(Conversation, conv_id)
     if conv is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到對話")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
     db.delete(conv)
 
 
 @router.put("/messages/{msg_id}/feedback", status_code=204)
 def set_feedback(msg_id: str, body: FeedbackIn, db: DB) -> None:
-    """對回答按讚／倒讚，可作為之後評測與調參的資料。"""
+    """Thumbs up / down on an answer; feeds evaluation and tuning later."""
     msg = db.get(Message, msg_id)
     if msg is None or msg.role != "assistant":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到回答")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Answer not found")
     msg.feedback = body.rating

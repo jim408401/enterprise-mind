@@ -1,4 +1,4 @@
-"""入庫管線：解析 → 切塊 → embedding → 寫入 Qdrant，並沿途更新文件狀態。"""
+"""Ingestion: parse -> chunk -> embed -> write to Qdrant, updating the document status."""
 
 from __future__ import annotations
 
@@ -7,26 +7,55 @@ import time
 from pathlib import Path
 
 from .chunking import make_chunks
+from .config import REPARSE_KEYS, Settings
 from .db import Document, DocumentStatus, session_scope
 from .parsing import parse_file
-from .parsing.base import save_parsed
+from .parsing.base import load_parsed, save_parsed
 from .services import Services
 from .sparse import document_sparse
-from .vectorstore import DocMeta
+from .vectorstore import LEGACY_MODEL, DocMeta
 
 log = logging.getLogger(__name__)
 
+BUSY = (
+    DocumentStatus.PARSING,
+    DocumentStatus.OCR,
+    DocumentStatus.DESCRIBING,
+    DocumentStatus.EMBEDDING,
+)
 
-def parsed_path(settings, doc_id: str) -> Path:
+
+def parsed_path(settings: Settings, doc_id: str) -> Path:
     return settings.parsed_dir / f"{doc_id}.json"
 
 
-def remove_parsed(settings, doc_id: str) -> None:
+def remove_parsed(settings: Settings, doc_id: str) -> None:
     parsed_path(settings, doc_id).unlink(missing_ok=True)
 
 
+def parse_signature(settings: Settings, content_hash: str) -> dict:
+    """Settings that change the parse result; a cached parse is reused only if they match."""
+    return {"content_hash": content_hash, **{k: getattr(settings, k) for k in REPARSE_KEYS}}
+
+
+def index_config(settings: Settings) -> dict:
+    return {
+        "embed_model": settings.embed_model,
+        "chunk_strategy": settings.chunk_strategy,
+        "chunk_size": settings.chunk_size,
+        "chunk_overlap": settings.chunk_overlap,
+    }
+
+
+def needs_reindex(doc_config: dict | None, settings: Settings) -> bool:
+    """True when a ready document was indexed with other settings than the current ones."""
+    if doc_config is None:  # indexed by an older version: bge-m3 with structure chunking
+        return settings.embed_model.split(":")[0] != LEGACY_MODEL
+    return doc_config != index_config(settings)
+
+
 def _set_status(services: Services, doc_id: str, status: DocumentStatus, **fields) -> bool:
-    """更新狀態；文件已被刪除時回傳 False。"""
+    """Update the status; returns False if the document was deleted meanwhile."""
     with session_scope(services.settings.db_path) as s:
         doc = s.get(Document, doc_id)
         if doc is None:
@@ -38,12 +67,12 @@ def _set_status(services: Services, doc_id: str, status: DocumentStatus, **field
 
 
 def ingest_document(doc_id: str, services: Services) -> int:
-    """處理一份文件，回傳寫入的 chunk 數。失敗時狀態設為 failed 並記錄錯誤。"""
+    """Process one document and return the number of chunks written."""
     settings = services.settings
     with session_scope(settings.db_path) as s:
         doc = s.get(Document, doc_id)
         if doc is None:
-            log.warning("文件 %s 已不存在，略過", doc_id)
+            log.warning("Document %s no longer exists, skipping", doc_id)
             return 0
         meta = DocMeta(
             document_id=doc.id,
@@ -62,23 +91,30 @@ def ingest_document(doc_id: str, services: Services) -> int:
         def on_stage(stage: str, detail: str | None = None) -> None:
             _set_status(services, doc_id, DocumentStatus(stage), progress=detail)
 
-        parsed = parse_file(path, settings, services.ocr, on_stage=on_stage, suffix=suffix)
-        try:
-            save_parsed(parsed, parsed_path(settings, doc_id))
-        except OSError as exc:  # 快取失敗不影響入庫
-            log.warning("解析結果快取寫入失敗：%s", exc)
+        signature = parse_signature(settings, meta.content_hash)
+        cache = parsed_path(settings, doc_id)
+        parsed = load_parsed(cache, signature)
+        if parsed is None:
+            parsed = parse_file(path, settings, services.ocr, on_stage=on_stage, suffix=suffix)
+            try:
+                save_parsed(parsed, cache, signature)
+            except OSError as exc:  # caching is optional
+                log.warning("Could not cache the parse result: %s", exc)
+        else:
+            log.info("%s: reusing the cached parse result", meta.filename)
+
         chunks = make_chunks(
             parsed.blocks, settings.chunk_strategy, settings.chunk_size, settings.chunk_overlap
         )
         if not chunks:
-            raise ValueError("文件解析後沒有任何文字內容")
+            raise ValueError("No text found in the document")
 
-        _set_status(services, doc_id, DocumentStatus.EMBEDDING, progress=f"{len(chunks)} 塊")
+        _set_status(services, doc_id, DocumentStatus.EMBEDDING, progress=f"{len(chunks)} chunks")
         texts = [c.embedding_text(meta.filename) for c in chunks]
         vectors = services.ollama.embed(texts)
-        sparse = [document_sparse(t) for t in texts]  # BM25 關鍵字檢索用
+        sparse = [document_sparse(t) for t in texts]
 
-        # 先刪舊向量再寫入，重新索引時不會留下殘塊
+        # Remove old vectors first so a re-index leaves no stale chunks
         services.vectors.delete_document(doc_id)
         n = services.vectors.upsert_chunks(meta, chunks, vectors, sparse)
 
@@ -90,15 +126,16 @@ def ingest_document(doc_id: str, services: Services) -> int:
             num_chunks=n,
             num_pages=parsed.num_pages,
             ocr_pages=parsed.ocr_pages,
+            index_config=index_config(settings),
         )
-        if not still_exists:  # 處理期間文件被刪除：清掉剛寫入的向量
-            services.vectors.delete_document(doc_id)
+        if not still_exists:  # deleted while processing
+            services.vectors.delete_everywhere(document_id=doc_id)
             remove_parsed(settings, doc_id)
             return 0
-        log.info("%s 入庫完成：%d chunks，%.1fs", meta.filename, n, time.monotonic() - t0)
+        log.info("%s indexed: %d chunks in %.1fs", meta.filename, n, time.monotonic() - t0)
         return n
     except Exception as exc:
-        log.exception("%s 入庫失敗", meta.filename)
+        log.exception("Indexing %s failed", meta.filename)
         _set_status(
             services,
             doc_id,
@@ -110,18 +147,11 @@ def ingest_document(doc_id: str, services: Services) -> int:
 
 
 def recover_interrupted(services: Services) -> list[str]:
-    """worker 被中斷（例如 Ctrl+C）時，處理到一半的文件會卡在處理中狀態。
-    worker 啟動時把它們改回 queued，回傳需要重新排入佇列的文件 id。"""
+    """Documents left half-processed by a stopped worker go back to the queue."""
     from sqlalchemy import select
 
-    busy = (
-        DocumentStatus.PARSING,
-        DocumentStatus.OCR,
-        DocumentStatus.DESCRIBING,
-        DocumentStatus.EMBEDDING,
-    )
     with session_scope(services.settings.db_path) as s:
-        docs = list(s.scalars(select(Document).where(Document.status.in_(busy))))
+        docs = list(s.scalars(select(Document).where(Document.status.in_(BUSY))))
         for d in docs:
             d.status, d.progress = DocumentStatus.QUEUED, None
         return [d.id for d in docs]
