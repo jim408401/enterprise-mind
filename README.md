@@ -50,8 +50,7 @@
 
 ```bash
 brew install uv ollama
-ollama serve            # 或開啟 Ollama App
-ollama pull gemma4:e4b
+ollama pull gemma4:e4b   # 也可以略過，啟動時會詢問是否下載
 ollama pull bge-m3
 ```
 
@@ -60,9 +59,11 @@ ollama pull bge-m3
 ```bash
 git clone https://github.com/jim408401/enterprise-mind.git
 cd enterprise-mind
-uv sync
+uv sync              # 自動建立 .venv 虛擬環境並安裝所有套件
 cp .env.example .env
 ```
+
+不需要手動建立或啟用虛擬環境：`uv sync` 會在專案內建立 `.venv`，之後所有指令都用 `uv run` 執行，會自動使用這個環境。
 
 ### 3. 下載 Reranker 與 Docling 模型（一次即可，之後完全離線）
 
@@ -72,15 +73,24 @@ uv run enterprise-mind download-models
 
 會下載 `bge-reranker-v2-m3`（約 2.2GB，存在 Hugging Face 快取）和 Docling 的版面與表格模型（存到 `data/docling-models`）。`.env` 裡的 `EM_DOCLING_ARTIFACTS_PATH=data/docling-models` 會讓 Docling 只讀本機模型。下載完成後可在 shell 設定 `export HF_HUB_OFFLINE=1`，確保不再連網。
 
-### 4. 啟動 Qdrant
+### 4. 啟動
 
 ```bash
-docker compose up -d
+uv run enterprise-mind
 ```
 
-管理介面：<http://localhost:6333/dashboard>
+這一行會依序：
 
-### 5. 啟動服務（三個終端機）
+1. 檢查 Qdrant，沒在跑就自動 `docker compose up -d`（請先開 Docker Desktop）
+2. 檢查 Ollama，沒在跑就自動開啟 Ollama App；缺模型會詢問是否下載（加 `--pull` 直接下載）
+3. 同時啟動 API、背景 worker、前端，並自動開啟瀏覽器 <http://127.0.0.1:8501>
+
+所有服務的訊息都會顯示在同一個終端機，按 Ctrl+C 一次全部關閉。Qdrant 容器會繼續在背景執行，要關閉請用 `docker compose down`。
+
+> 為什麼是三個服務？API 負責回應網頁操作；worker 專門在背景處理耗時的解析與 OCR，上傳大檔時網頁才不會卡住；前端是另一個 Streamlit 程式。`enterprise-mind` 會幫你一起管理它們。
+
+<details>
+<summary>個別啟動（除錯用）</summary>
 
 ```bash
 uv run enterprise-mind check    # 檢查 Ollama 模型與 Qdrant
@@ -88,6 +98,8 @@ uv run enterprise-mind api      # 後端 API：http://127.0.0.1:8000/docs
 uv run enterprise-mind worker   # 背景入庫；24GB 建議維持 1 個 worker
 uv run enterprise-mind ui       # 前端：http://127.0.0.1:8501
 ```
+
+</details>
 
 前端有三頁：
 
@@ -226,5 +238,6 @@ src/enterprise_mind/
 ├── tasks.py           # Huey 任務
 ├── api/               # FastAPI（main.py 文件／知識庫，chat.py 問答）
 ├── ui/                # Streamlit 前端（views/ 下三頁）
-└── cli.py             # enterprise-mind api | worker | ui | check | download-models
+├── launcher.py        # 一鍵啟動
+└── cli.py             # enterprise-mind [start] | api | worker | ui | check | download-models
 ```
