@@ -25,6 +25,7 @@ from .schemas import (
     ChatResponse,
     ConversationDetail,
     ConversationOut,
+    FeedbackIn,
     SearchRequest,
     SourceOut,
 )
@@ -271,3 +272,12 @@ def delete_conversation(conv_id: str, db: DB) -> None:
     if conv is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到對話")
     db.delete(conv)
+
+
+@router.put("/messages/{msg_id}/feedback", status_code=204)
+def set_feedback(msg_id: str, body: FeedbackIn, db: DB) -> None:
+    """對回答按讚／倒讚，可作為之後評測與調參的資料。"""
+    msg = db.get(Message, msg_id)
+    if msg is None or msg.role != "assistant":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到回答")
+    msg.feedback = body.rating

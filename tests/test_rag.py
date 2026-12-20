@@ -198,3 +198,14 @@ def test_answer_continues_after_client_disconnects(client, services, tmp_path):
     last = msgs[-1]
     assert last["id"] == msg_id and last["status"] == "done"
     assert last["content"] == services.ollama.answer_reply and last["cited"] == [1]
+
+
+def test_feedback(client, tmp_path):
+    hr, _ = _seed(client, tmp_path)
+    body = client.post("/chat", json={"question": "病假證明", "kb_ids": [hr]}).json()
+    msg_id, conv_id = body["message_id"], body["conversation_id"]
+    assert client.put(f"/messages/{msg_id}/feedback", json={"rating": 0}).status_code == 204
+    msgs = client.get(f"/conversations/{conv_id}").json()["messages"]
+    assert msgs[-1]["feedback"] == 0
+    assert client.put("/messages/nope/feedback", json={"rating": 1}).status_code == 404
+    assert client.put(f"/messages/{msg_id}/feedback", json={"rating": 5}).status_code == 422
