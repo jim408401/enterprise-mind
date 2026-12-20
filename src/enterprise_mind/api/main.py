@@ -19,13 +19,12 @@ from ..ollama import OllamaError
 from ..services import Services, get_services
 from ..storage import FileTooLarge, place_file, remove_file, save_stream
 from ..tasks import enqueue_ingest
+from .chat import router as chat_router
 from .schemas import (
     ChunkOut,
     DocumentOut,
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
-    SearchHit,
-    SearchRequest,
     UploadResult,
 )
 
@@ -305,14 +304,23 @@ def reindex_document(doc_id: str, db: DB) -> Document:
     return _doc_or_404(db, doc_id)
 
 
-# ---------------- 檢索（除錯用，里程碑 2 換成混合檢索＋Rerank） ----------------
+@app.post("/knowledge-bases/{kb_id}/reindex", response_model=list[DocumentOut], status_code=202)
+def reindex_knowledge_base(kb_id: str, db: DB) -> list[Document]:
+    """整個知識庫重新索引（例如調整切塊參數、或升級後補齊 BM25 索引）。"""
+    _kb_or_404(db, kb_id)
+    busy = (DocumentStatus.PARSING, DocumentStatus.OCR, DocumentStatus.EMBEDDING)
+    docs = [
+        d
+        for d in db.scalars(select(Document).where(Document.kb_id == kb_id))
+        if d.status not in busy
+    ]
+    for d in docs:
+        d.status, d.error = DocumentStatus.QUEUED, None
+    db.commit()
+    for d in docs:
+        enqueue_ingest(d.id)
+    db.expire_all()
+    return list(db.scalars(select(Document).where(Document.kb_id == kb_id)).all())
 
 
-@app.post("/search", response_model=list[SearchHit])
-def search(body: SearchRequest, svc: Svc) -> list[SearchHit]:
-    try:
-        [vec] = svc.ollama.embed([body.query])
-    except OllamaError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    hits = svc.vectors.search(vec, kb_ids=body.kb_ids, limit=body.limit)
-    return [SearchHit(score=h.score, **(h.payload or {})) for h in hits]
+app.include_router(chat_router)

@@ -76,6 +76,24 @@ class FakeOllama:
     def chat_with_image(self, prompt: str, image: Image.Image, model: str | None = None) -> str:
         return FAKE_OCR_MARKDOWN
 
+    # --- 問答 ---
+    # 測試可設定 chat_reply（改寫問題）與 answer_reply（最終回答）；
+    # 預設回答會引用 [1]，並把收到的訊息記在 last_messages 供檢查
+    chat_reply: str | None = None
+    answer_reply: str = "根據規定，病假超過三天需附醫院診斷證明 [1]。"
+    last_messages: list[dict] | None = None
+    chat_prompts: list[str] = []
+
+    def chat(self, messages: list[dict], model: str | None = None) -> str:
+        self.chat_prompts = [*self.chat_prompts, messages[-1]["content"]]
+        return self.chat_reply if self.chat_reply is not None else messages[-1]["content"]
+
+    def chat_stream(self, messages: list[dict], model: str | None = None):
+        self.last_messages = messages
+        text = self.answer_reply
+        for i in range(0, len(text), 4):
+            yield text[i : i + 4]
+
     def ping(self) -> list[str]:
         return ["gemma4:e4b", "bge-m3:latest"]
 
@@ -94,6 +112,23 @@ class FakeOcr:
         return "這是一張流程圖：申請 → 主管核准 → 人資備查。"
 
 
+class FakeReranker:
+    """以字元 bigram 重疊率當相關分數（0~1）。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def score(self, query: str, passages):
+        self.calls += 1
+
+        def grams(t):
+            t = "".join(t.split())
+            return {t[i : i + 2] for i in range(len(t) - 1)}
+
+        q = grams(query)
+        return [len(q & grams(p)) / (len(q) or 1) for p in passages]
+
+
 @pytest.fixture
 def settings():
     return get_settings()
@@ -105,7 +140,11 @@ def services(settings):
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     svc = Services(
-        settings=settings, ollama=FakeOllama(), ocr=FakeOcr(), vectors=VectorStore(settings)
+        settings=settings,
+        ollama=FakeOllama(),
+        ocr=FakeOcr(),
+        vectors=VectorStore(settings),
+        reranker=FakeReranker(),
     )
     set_services(svc)
     yield svc

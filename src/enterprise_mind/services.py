@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .config import Settings, get_settings
 from .ollama import OllamaClient
 from .parsing.ocr import OcrEngine, build_ocr_engine
+from .reranker import Reranker, build_reranker
 from .vectorstore import VectorStore
 
 
@@ -16,6 +17,7 @@ class Services:
     ollama: OllamaClient
     ocr: OcrEngine
     vectors: VectorStore
+    reranker: Reranker
 
 
 _services: Services | None = None
@@ -28,6 +30,7 @@ def build_services(settings: Settings) -> Services:
         ollama=ollama,
         ocr=build_ocr_engine(settings, ollama),
         vectors=VectorStore(settings),
+        reranker=build_reranker(settings),
     )
 
 

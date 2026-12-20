@@ -10,6 +10,7 @@ from .chunking import chunk_blocks
 from .db import Document, DocumentStatus, session_scope
 from .parsing import parse_file
 from .services import Services
+from .sparse import document_sparse
 from .vectorstore import DocMeta
 
 log = logging.getLogger(__name__)
@@ -58,11 +59,13 @@ def ingest_document(doc_id: str, services: Services) -> int:
             raise ValueError("文件解析後沒有任何文字內容")
 
         _set_status(services, doc_id, DocumentStatus.EMBEDDING)
-        vectors = services.ollama.embed([c.embedding_text(meta.filename) for c in chunks])
+        texts = [c.embedding_text(meta.filename) for c in chunks]
+        vectors = services.ollama.embed(texts)
+        sparse = [document_sparse(t) for t in texts]  # BM25 關鍵字檢索用
 
         # 先刪舊向量再寫入，重新索引時不會留下殘塊
         services.vectors.delete_document(doc_id)
-        n = services.vectors.upsert_chunks(meta, chunks, vectors)
+        n = services.vectors.upsert_chunks(meta, chunks, vectors, sparse)
 
         still_exists = _set_status(
             services,

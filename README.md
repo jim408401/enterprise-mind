@@ -2,7 +2,7 @@
 
 完全離線、跑在 Mac 上的企業內部知識問答平台（Advanced RAG）。使用者自行上傳文件，系統在背景解析、切塊、向量化後存入知識庫。
 
-> 目前完成 **里程碑 1：文件入庫管線**。混合檢索＋Rerank＋引用回答（里程碑 2）、Streamlit 前端（里程碑 3）、評測（里程碑 4）接續開發。
+> 已完成：**里程碑 1** 文件入庫管線、**里程碑 2** 混合檢索＋Rerank＋引用回答、**里程碑 3** Streamlit 前端。下一步：評測集與調參（里程碑 4）。
 
 ## 架構
 
@@ -21,14 +21,25 @@
             ├─ OCR 備案：macOS Vision（ocrmac）
             ├─ 結構化切塊：不跨章節、不跨工作表，保留檔名／頁碼／章節路徑
             ├─ embedding（Ollama bge-m3，1024 維）
+            ├─ BM25 稀疏向量（jieba 斷詞，繁體先轉簡體再斷詞）
             └─ 寫入 Qdrant（status: ready）
+
+問答（/chat、/chat/stream）
+  ├─ 多輪對話：用 LLM 把追問改寫成獨立問題
+  ├─ 混合檢索：dense（bge-m3）＋ BM25（Qdrant sparse＋IDF）各取 40 筆，RRF 融合取 30 筆
+  ├─ Rerank：bge-reranker-v2-m3（MPS）重新排序，低於門檻的丟掉，取前 6 筆
+  │    └─ 全部不相關 → 直接回答「找不到」，不呼叫 LLM
+  └─ gemma4:e4b 依參考資料回答，句尾標 [n] 引用；資料不足就說找不到
 ```
 
 | 元件 | 選用 |
 | --- | --- |
 | LLM / VLM | Ollama＋`gemma4:e4b`（問答與 OCR 共用一個模型） |
 | Embedding | Ollama＋`bge-m3` |
-| 向量庫 | Qdrant（Docker），單一 collection、以 `kb_id` 過濾；已預留 sparse 向量欄位供混合檢索 |
+| Reranker | `BAAI/bge-reranker-v2-m3`（sentence-transformers CrossEncoder，Apple Silicon 用 MPS＋fp16） |
+| 向量庫 | Qdrant（Docker），單一 collection、以 `kb_id` 過濾；dense＋sparse 具名向量 |
+| 關鍵字檢索 | BM25：jieba 斷詞＋OpenCC 繁轉簡，存成 Qdrant sparse 向量，IDF 由 Qdrant 計算 |
+| 前端 | Streamlit（知識問答、上傳文件、文件管理） |
 | 文件解析 | Docling、python-docx、openpyxl、pypdfium2；備案 OCR `ocrmac` |
 | 後端 | FastAPI、Huey＋SQLite、SQLAlchemy |
 | 開發 | uv、pytest、ruff |
@@ -53,13 +64,13 @@ uv sync
 cp .env.example .env
 ```
 
-### 3. 下載 Docling 模型（一次即可，之後完全離線）
+### 3. 下載 Reranker 與 Docling 模型（一次即可，之後完全離線）
 
 ```bash
-uv run docling-tools models download layout tableformer -o data/docling-models
+uv run enterprise-mind download-models
 ```
 
-`.env` 裡的 `EM_DOCLING_ARTIFACTS_PATH=data/docling-models` 會讓 Docling 只讀本機模型。
+會下載 `bge-reranker-v2-m3`（約 2.2GB，存在 Hugging Face 快取）和 Docling 的版面與表格模型（存到 `data/docling-models`）。`.env` 裡的 `EM_DOCLING_ARTIFACTS_PATH=data/docling-models` 會讓 Docling 只讀本機模型。下載完成後可在 shell 設定 `export HF_HUB_OFFLINE=1`，確保不再連網。
 
 ### 4. 啟動 Qdrant
 
@@ -69,13 +80,22 @@ docker compose up -d
 
 管理介面：<http://localhost:6333/dashboard>
 
-### 5. 啟動 API 與背景 worker（兩個終端機）
+### 5. 啟動服務（三個終端機）
 
 ```bash
 uv run enterprise-mind check    # 檢查 Ollama 模型與 Qdrant
-uv run enterprise-mind api      # http://127.0.0.1:8000/docs
+uv run enterprise-mind api      # 後端 API：http://127.0.0.1:8000/docs
 uv run enterprise-mind worker   # 背景入庫；24GB 建議維持 1 個 worker
+uv run enterprise-mind ui       # 前端：http://127.0.0.1:8501
 ```
+
+前端有三頁：
+
+- **知識問答**：選擇查詢範圍（可多選知識庫，不選＝全部），回答即時串流顯示，附引用來源（檔名、頁碼、章節、相關度）；側欄可切換、新增對話
+- **上傳文件**：建立知識庫、拖曳多檔上傳，每 3 秒更新處理進度
+- **文件管理**：依狀態篩選、檢視切塊結果、重新索引、刪除文件或整個知識庫
+
+第一次提問時會載入 Reranker（約 10 秒），之後就很快。
 
 ## API 使用範例
 
@@ -100,7 +120,15 @@ curl localhost:8000/documents/<doc_id>/chunks
 curl -X POST localhost:8000/documents/<doc_id>/reindex
 curl -X DELETE localhost:8000/documents/<doc_id>
 
-# 除錯用向量檢索（里程碑 2 會換成混合檢索＋Rerank）
+# 問答（回傳 conversation_id，帶回去就能多輪對話）
+curl -X POST localhost:8000/chat -H 'content-type: application/json' \
+  -d '{"question": "病假要附什麼證明？", "kb_ids": ["<kb_id>"], "user": "jim"}'
+
+# 串流問答（NDJSON：meta → query → sources → token… → done）
+curl -N -X POST localhost:8000/chat/stream -H 'content-type: application/json' \
+  -d '{"question": "那超過三天呢？", "conversation_id": "<conversation_id>"}'
+
+# 只做檢索（混合檢索＋Rerank），除錯與評測用
 curl -X POST localhost:8000/search -H 'content-type: application/json' \
   -d '{"query": "病假要附什麼證明", "kb_ids": ["<kb_id>"]}'
 ```
@@ -116,6 +144,11 @@ curl -X POST localhost:8000/search -H 'content-type: application/json' \
 | `GET /documents/{id}/chunks` | 檢視切塊與 metadata |
 | `POST /documents/{id}/reindex` | 重新解析並索引 |
 | `DELETE /documents/{id}` | 刪除文件、檔案與向量 |
+| `POST /knowledge-bases/{id}/reindex` | 整個知識庫重新索引 |
+| `POST /chat` | 問答，回傳答案、引用編號、來源 |
+| `POST /chat/stream` | 串流問答（NDJSON） |
+| `POST /search` | 只做檢索＋Rerank |
+| `GET /conversations` / `GET /conversations/{id}` / `DELETE` | 對話紀錄 |
 | `GET /health` | Ollama 模型與 Qdrant 狀態 |
 
 ### 上傳去重規則
@@ -146,6 +179,11 @@ Qdrant payload：`text`、`document_id`、`kb_id`、`filename`、`page_start`、
 | `EM_EMBED_MODEL` | `bge-m3` | Embedding 模型 |
 | `EM_QDRANT_URL` | `http://localhost:6333` | 設為 `:memory:` 可不用 Docker（資料不保留） |
 | `EM_OCR_ENGINE` | `auto` | `auto`＝先 VLM 失敗改 ocrmac；`vlm`；`ocrmac`（最快、不描述圖表） |
+| `EM_LLM_MODEL` | `gemma4:e4b` | 回答用的模型；中文品質不夠可改 `qwen3:14b` |
+| `EM_RERANK_ENABLED` | `true` | 關掉就只用 RRF 排序 |
+| `EM_RELEVANCE_THRESHOLD` | `0.02` | Rerank 分數低於此值視為不相關；太常回答「找不到」就調低 |
+| `EM_CONTEXT_TOP_K` | `6` | 放進提示詞的 chunk 數 |
+| `EM_LLM_NUM_CTX` | `8192` | LLM 上下文長度 |
 | `EM_DESCRIBE_PICTURES` | `true` | 文字型文件裡的圖片是否交給 VLM 描述（關掉可大幅加速） |
 | `EM_SCANNED_PAGE_MIN_CHARS` | `20` | PDF 頁面文字少於此字數視為掃描頁 |
 | `EM_CHUNK_SIZE` / `EM_CHUNK_OVERLAP` | `800` / `120` | 切塊大小（字元） |
@@ -159,7 +197,11 @@ uv run ruff check .
 uv run ruff format .
 ```
 
-測試使用 Qdrant 記憶體模式、假的 Ollama 客戶端與 Huey 立即模式，涵蓋解析（Docling、掃描頁偵測、Excel、圖片 OCR）、切塊、上傳去重、更新版本、刪除、重新索引、失敗重試與知識庫過濾。
+測試使用 Qdrant 記憶體模式、假的 Ollama 客戶端與 Reranker、Huey 立即模式，涵蓋解析（Docling、掃描頁偵測、Excel、圖片 OCR）、切塊、上傳去重、更新版本、刪除、重新索引、失敗重試、BM25 斷詞、混合檢索、Rerank 門檻、引用解析、找不到時不呼叫 LLM、多輪改寫、串流 API 與對話紀錄。
+
+### 從里程碑 1 升級
+
+里程碑 1 入庫的文件沒有 BM25 索引，升級後對每個知識庫執行一次重新索引（前端「文件管理」→「整個知識庫重新索引」，或 `POST /knowledge-bases/{id}/reindex`）。
 
 ## 專案結構
 
@@ -176,9 +218,13 @@ src/enterprise_mind/
 │   ├── ocr.py         # VLM OCR、ocrmac 備案、圖表描述
 │   └── base.py        # Block 資料結構、Markdown 轉區塊
 ├── chunking.py        # 結構化切塊
-├── vectorstore.py     # Qdrant
+├── sparse.py          # BM25 稀疏向量（jieba＋OpenCC）
+├── vectorstore.py     # Qdrant（dense、sparse、混合檢索）
+├── reranker.py        # bge-reranker-v2-m3
+├── rag.py             # 問題改寫、檢索、Rerank、引用回答
 ├── ingest.py          # 入庫管線（狀態流轉）
 ├── tasks.py           # Huey 任務
-├── api/               # FastAPI
-└── cli.py             # enterprise-mind api | worker | check
+├── api/               # FastAPI（main.py 文件／知識庫，chat.py 問答）
+├── ui/                # Streamlit 前端（views/ 下三頁）
+└── cli.py             # enterprise-mind api | worker | ui | check | download-models
 ```

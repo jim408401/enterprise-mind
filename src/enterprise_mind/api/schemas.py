@@ -67,8 +67,66 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=50)
 
 
-class SearchHit(ChunkOut):
-    score: float
+# ---------------- 問答 ----------------
+
+
+class SourceOut(BaseModel):
+    n: int
     document_id: str
-    filename: str
     kb_id: str
+    filename: str
+    text: str
+    page_start: int | None = None
+    page_end: int | None = None
+    section: str = ""
+    sheet: str | None = None
+    location: str = ""
+    label: str = ""
+    rerank_score: float | None = None
+    retrieval_score: float = 0.0
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    # None：沿用對話先前的設定（新對話＝全部知識庫）；[]：全部知識庫
+    kb_ids: list[str] | None = None
+    user: str = "anonymous"
+
+
+class ChatResponse(BaseModel):
+    conversation_id: str
+    message_id: str
+    answer: str
+    found: bool
+    cited: list[int]
+    sources: list[SourceOut]
+    standalone_query: str
+
+
+class MessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    role: str
+    content: str
+    sources: list[SourceOut] = []
+    cited: list[int] = []
+    found: bool = True
+    standalone_query: str | None = None
+    created_at: datetime
+
+
+class ConversationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    title: str
+    kb_ids: list[str]
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationDetail(ConversationOut):
+    messages: list[MessageOut] = []
