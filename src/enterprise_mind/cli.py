@@ -1,4 +1,4 @@
-"""命令列：enterprise-mind api | worker | check"""
+"""命令列：enterprise-mind [start] | api | worker | ui | check | download-models"""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="enterprise-mind")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p_start = sub.add_parser("start", help="一鍵啟動全部服務（預設指令）")
+    p_start.add_argument("--api-port", type=int, default=8000)
+    p_start.add_argument("--ui-port", type=int, default=8501)
+    p_start.add_argument("--pull", action="store_true", help="缺少的 Ollama 模型自動下載")
+    p_start.add_argument("--no-browser", action="store_true", help="不要自動開啟瀏覽器")
+
     p_api = sub.add_parser("api", help="啟動 FastAPI 服務")
     p_api.add_argument("--host", default="127.0.0.1")
     p_api.add_argument("--port", type=int, default=8000)
@@ -22,14 +28,27 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ui = sub.add_parser("ui", help="啟動 Streamlit 前端")
     p_ui.add_argument("--port", type=int, default=8501)
+    p_ui.add_argument("--headless", action="store_true", help="不要自動開啟瀏覽器")
 
     sub.add_parser("check", help="檢查 Ollama 模型與 Qdrant 連線")
     sub.add_parser("download-models", help="下載 Reranker 與 Docling 模型（之後可完全離線）")
 
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # 不帶子指令（或只帶 start 的選項）＝一鍵啟動
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["start", *argv]
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    if args.cmd == "start":
+        from .launcher import start
+
+        return start(
+            args.api_port, args.ui_port, auto_pull=args.pull, open_browser=not args.no_browser
+        )
 
     if args.cmd == "api":
         import uvicorn
@@ -70,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
             "false",
             "--client.toolbarMode",
             "minimal",
+            "--server.headless",
+            "true" if args.headless else "false",
         ]
         return subprocess.call(cmd)
 
