@@ -116,7 +116,12 @@ class MessageOut(BaseModel):
     found: bool = True
     standalone_query: str | None = None
     status: str | None = "done"
+    feedback: int | None = None
     created_at: datetime
+
+
+class FeedbackIn(BaseModel):
+    rating: int | None = Field(default=None, ge=0, le=1)  # 1 有幫助、0 沒幫助、None 取消
 
 
 class ConversationOut(BaseModel):

@@ -131,6 +131,8 @@ class Message(Base):
     standalone_query: Mapped[str | None] = mapped_column(Text, nullable=True)
     # assistant 訊息的產生狀態：generating（產生中）| done | error；NULL 視為 done
     status: Mapped[str | None] = mapped_column(String(20), nullable=True, default="done")
+    # 使用者回饋：1＝有幫助、0＝沒幫助、NULL＝未評；之後可當作評測資料
+    feedback: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")

@@ -1,0 +1,8 @@
+# Streamlit 前端設定（在專案根目錄執行 enterprise-mind 時生效）
+# 不設定 [theme]，讓介面跟著系統的淺色／深色模式
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

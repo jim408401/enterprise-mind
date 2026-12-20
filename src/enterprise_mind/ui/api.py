@@ -80,6 +80,13 @@ def delete(path: str) -> Any:
         raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
 
 
+def put(path: str, json_body: Any = None) -> Any:
+    try:
+        return _check(_client().put(path, json=json_body))
+    except httpx.HTTPError as exc:
+        raise ApiError(f"無法連線後端 {API_URL}：{exc}") from exc
+
+
 def health() -> dict | None:
     try:
         return _check(_client().get("/health", timeout=5))
