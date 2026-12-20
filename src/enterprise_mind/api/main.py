@@ -32,6 +32,13 @@ log = logging.getLogger(__name__)
 
 app = FastAPI(title="enterprise-mind", version=__version__)
 
+_BUSY = (
+    DocumentStatus.PARSING,
+    DocumentStatus.OCR,
+    DocumentStatus.DESCRIBING,
+    DocumentStatus.EMBEDDING,
+)
+
 
 def get_db(settings: Annotated[Settings, Depends(get_settings)]) -> Iterator[Session]:
     with session_scope(settings.db_path) as s:
@@ -295,7 +302,7 @@ def delete_document(doc_id: str, db: DB, svc: Svc) -> None:
 @app.post("/documents/{doc_id}/reindex", response_model=DocumentOut, status_code=202)
 def reindex_document(doc_id: str, db: DB) -> Document:
     doc = _doc_or_404(db, doc_id)
-    if doc.status in (DocumentStatus.PARSING, DocumentStatus.OCR, DocumentStatus.EMBEDDING):
+    if doc.status in _BUSY:
         raise HTTPException(status.HTTP_409_CONFLICT, "文件處理中，請稍後再試")
     doc.status, doc.error = DocumentStatus.QUEUED, None
     db.commit()
@@ -308,11 +315,10 @@ def reindex_document(doc_id: str, db: DB) -> Document:
 def reindex_knowledge_base(kb_id: str, db: DB) -> list[Document]:
     """整個知識庫重新索引（例如調整切塊參數、或升級後補齊 BM25 索引）。"""
     _kb_or_404(db, kb_id)
-    busy = (DocumentStatus.PARSING, DocumentStatus.OCR, DocumentStatus.EMBEDDING)
     docs = [
         d
         for d in db.scalars(select(Document).where(Document.kb_id == kb_id))
-        if d.status not in busy
+        if d.status not in _BUSY
     ]
     for d in docs:
         d.status, d.error = DocumentStatus.QUEUED, None

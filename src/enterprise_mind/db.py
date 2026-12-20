@@ -49,7 +49,8 @@ class Base(DeclarativeBase):
 class DocumentStatus(enum.StrEnum):
     QUEUED = "queued"  # 已上傳，等待處理
     PARSING = "parsing"  # 解析中
-    OCR = "ocr"  # VLM OCR 中
+    OCR = "ocr"  # 掃描頁／圖片 OCR 中
+    DESCRIBING = "describing"  # 文件內的圖片／圖表交給 VLM 產生描述中
     EMBEDDING = "embedding"  # 產生向量中
     READY = "ready"  # 完成
     FAILED = "failed"  # 失敗
@@ -83,6 +84,7 @@ class Document(Base):
         Enum(DocumentStatus, native_enum=False, length=20), default=DocumentStatus.QUEUED
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    progress: Mapped[str | None] = mapped_column(String(100), nullable=True)  # 例如「第 3/12 頁」
     num_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
     num_chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ocr_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -146,7 +148,22 @@ def get_engine(db_path: Path) -> Engine:
         cur.close()
 
     Base.metadata.create_all(engine)
+    _add_missing_columns(engine)
     return engine
+
+
+def _add_missing_columns(engine: Engine) -> None:
+    """簡易遷移：舊資料庫缺少的新欄位（皆可為 NULL）直接 ALTER TABLE 補上。"""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            existing = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in existing and col.nullable:
+                    ddl = col.type.compile(dialect=engine.dialect)
+                    conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" {ddl}'))
 
 
 @lru_cache

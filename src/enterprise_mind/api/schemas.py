@@ -35,6 +35,7 @@ class DocumentOut(BaseModel):
     size_bytes: int
     status: DocumentStatus
     error: str | None
+    progress: str | None = None
     num_pages: int | None
     num_chunks: int | None
     ocr_pages: int | None

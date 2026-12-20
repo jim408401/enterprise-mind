@@ -16,6 +16,7 @@ STATUS_LABEL = {
     "queued": "⏳ 排隊中",
     "parsing": "📄 解析中",
     "ocr": "🔍 OCR 中",
+    "describing": "🖼️ 描述圖表中",
     "embedding": "🧮 向量化中",
     "ready": "✅ 完成",
     "failed": "❌ 失敗",
@@ -27,7 +28,13 @@ ACTION_LABEL = {
     "requeued": "🔁 重新處理",
     "rejected": "⛔ 拒絕",
 }
-PROCESSING = {"queued", "parsing", "ocr", "embedding"}
+PROCESSING = {"queued", "parsing", "ocr", "describing", "embedding"}
+
+
+def status_text(doc: dict) -> str:
+    """狀態＋細節進度，例如「🔍 OCR 中（第 3/12 頁）」。"""
+    label = STATUS_LABEL.get(doc["status"], doc["status"])
+    return f"{label}（{doc['progress']}）" if doc.get("progress") else label
 
 
 class ApiError(RuntimeError):

@@ -36,11 +36,12 @@ class ParsedDocument:
     ocr_pages: int = 0
 
 
-# 解析過程回報階段（parsing / ocr），讓背景任務更新文件狀態
-StageCallback = Callable[[str], None]
+# 解析過程回報階段（parsing / ocr / describing）與細節進度（例如「第 3/12 頁」），
+# 讓背景任務更新文件狀態
+StageCallback = Callable[..., None]
 
 
-def noop_stage(_stage: str) -> None:
+def noop_stage(_stage: str, _detail: str | None = None) -> None:
     return None
 
 

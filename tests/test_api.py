@@ -170,3 +170,19 @@ def test_search_filters_by_kb(client, tmp_path):
     assert "診斷證明" in hits[0]["text"]
     hits = client.post("/search", json={"query": "筆電", "kb_ids": [it["id"]]}).json()
     assert hits and all(h["filename"] == "assets.xlsx" for h in hits)
+
+
+def test_old_database_gets_new_columns(tmp_path):
+    """舊版資料庫（沒有 progress 欄位）啟動時自動補欄位。"""
+    import sqlite3
+
+    from enterprise_mind.db import get_engine
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE documents (id VARCHAR(32) PRIMARY KEY, kb_id VARCHAR(32))")
+    con.commit()
+    con.close()
+    get_engine(db)
+    cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(documents)")}
+    assert "progress" in cols
