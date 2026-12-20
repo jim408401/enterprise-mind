@@ -5,12 +5,34 @@ from enterprise_mind.ui.common import current_user, render_sources
 
 st.title("💬 知識問答")
 
+
+def load_conversation(conv_id: str) -> None:
+    detail = api.get(f"/conversations/{conv_id}")
+    st.session_state["conversation_id"] = conv_id
+    st.query_params["c"] = conv_id
+    st.session_state["messages"] = detail["messages"]
+    st.session_state["chat_kbs"] = detail["kb_ids"]
+
+
+# 網址帶著對話 id（?c=...），重新整理瀏覽器也能回到同一個對話
+if "conversation_id" not in st.session_state and (c := st.query_params.get("c")):
+    st.session_state["conversation_id"] = c
+
+# 對話內容以後端為準：切換頁面再回來時，重新載入（包含背景仍在產生的回答）
+if conv_id := st.session_state.get("conversation_id"):
+    try:
+        load_conversation(conv_id)
+    except api.ApiError:
+        st.session_state.pop("conversation_id", None)
+        st.session_state["messages"] = []
+
 # ---------- 側欄：對話紀錄 ----------
 with st.sidebar:
     st.divider()
     if st.button("➕ 新對話", width="stretch"):
         st.session_state.pop("conversation_id", None)
         st.session_state["messages"] = []
+        st.query_params.pop("c", None)
         st.rerun()
     try:
         convs = api.get(
@@ -23,10 +45,7 @@ with st.sidebar:
     for c in convs[:20]:
         active = c["id"] == st.session_state.get("conversation_id")
         if st.button(("▶ " if active else "") + c["title"], key=f"conv_{c['id']}", width="stretch"):
-            detail = api.get(f"/conversations/{c['id']}")
-            st.session_state["conversation_id"] = c["id"]
-            st.session_state["messages"] = detail["messages"]
-            st.session_state["chat_kbs"] = detail["kb_ids"]
+            load_conversation(c["id"])
             st.rerun()
 
 # ---------- 知識庫範圍 ----------
@@ -49,15 +68,55 @@ selected = st.multiselect(
 )
 st.session_state["chat_kbs"] = selected
 
+
 # ---------- 對話內容 ----------
-messages: list[dict] = st.session_state.setdefault("messages", [])
-for m in messages:
+def render_message(m: dict) -> None:
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
         if m["role"] == "assistant":
+            q = m.get("standalone_query")
+            prev_q = m.get("_question")
+            if q and prev_q and q != prev_q:
+                st.caption(f"🔎 搜尋：{q}")
             render_sources(m.get("sources", []), m.get("cited", []))
 
-question = st.chat_input("輸入問題，例如：病假超過三天要附什麼證明？")
+
+messages: list[dict] = st.session_state.setdefault("messages", [])
+for i, m in enumerate(messages):
+    if m["role"] == "assistant" and i > 0:
+        m["_question"] = messages[i - 1]["content"]
+
+generating = bool(messages) and messages[-1].get("status") == "generating"
+for m in messages[:-1] if generating else messages:
+    render_message(m)
+
+
+@st.fragment(run_every=1)
+def follow_generating(conv_id: str) -> None:
+    """切換頁面回來時，回答可能仍在背景產生：每秒更新一次，完成後整頁重畫。"""
+    try:
+        msgs = api.get(f"/conversations/{conv_id}")["messages"]
+    except api.ApiError as exc:
+        st.error(str(exc))
+        return
+    last = msgs[-1]
+    if last.get("status") != "generating":
+        st.session_state["messages"] = msgs
+        st.rerun(scope="app")
+    with st.chat_message("assistant"):
+        if last["content"]:
+            st.markdown(last["content"] + " ▌")
+        else:
+            st.caption("⏳ 檢索與思考中…")
+
+
+if generating:
+    follow_generating(st.session_state["conversation_id"])
+
+question = st.chat_input(
+    "輸入問題，例如：病假超過三天要附什麼證明？",
+    disabled=generating,
+)
 if question:
     messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
@@ -77,6 +136,7 @@ if question:
                 t = ev["type"]
                 if t == "meta":
                     st.session_state["conversation_id"] = ev["conversation_id"]
+                    st.query_params["c"] = ev["conversation_id"]
                 elif t == "query":
                     state["query"] = ev["standalone_query"]
                 elif t == "sources":
@@ -113,5 +173,7 @@ if question:
             "content": state.get("answer") or (text if isinstance(text, str) else ""),
             "sources": state["sources"],
             "cited": state["cited"],
+            "standalone_query": state.get("query"),
+            "status": "done",
         }
     )

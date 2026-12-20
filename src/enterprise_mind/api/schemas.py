@@ -115,6 +115,7 @@ class MessageOut(BaseModel):
     cited: list[int] = []
     found: bool = True
     standalone_query: str | None = None
+    status: str | None = "done"
     created_at: datetime
 
 
